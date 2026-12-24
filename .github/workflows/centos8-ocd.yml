@@ -114,7 +114,7 @@ jobs:
             --binary .temp/glibc-ocd/ocd-linux-x64-glibc228 \
             --evidence .temp/glibc-ocd/ocd-smoke.json
       - name: Verify glibc baseline and packaging unit tests
-        run: node --test --test-name-pattern='glibc|Linux packaging|build inputs|wrong archives' test/release-tools.test.mjs
+        run: env -u OPEN_COMPUTE_BUILD_PROFILE node --test test/release-tools.test.mjs
       - name: Publish ocd binary to GitHub Release
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         env:
