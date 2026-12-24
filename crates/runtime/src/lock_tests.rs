@@ -69,15 +69,35 @@ fn private_lock_helpers_cover_unavailable_target_and_visitor_contracts() {
     };
     assert_eq!(
         target
-            .validate(
-                "https://github.com/elliothux/workerd",
-                "v1.20260830.1",
-                "unknown-target"
-            )
+            .validate(&lock.source, "v1.20260830.1", "unknown-target")
             .unwrap_err()
             .code(),
         ErrorCode::RuntimeInvalid
     );
+
+    let mut compat = lock.clone();
+    compat.release = "v1.20261201.1-open-compute-r27.976935249-glibc228".to_owned();
+    compat.source.build_inputs.insert(
+        "compatibilityProfile".to_owned(),
+        "linux-x64-glibc228".to_owned(),
+    );
+    compat.source.build_inputs.insert(
+        "compatibilityReleaseRepository".to_owned(),
+        "https://github.com/charlzyx/open-compute".to_owned(),
+    );
+    assert_eq!(
+        compat.source.compatibility_release_repository().unwrap(),
+        Some("https://github.com/charlzyx/open-compute")
+    );
+    let compat_target = RuntimeTarget {
+        archive_name: "workerd-linux-64.gz".to_owned(),
+        archive_url: "https://github.com/charlzyx/open-compute/releases/download/v1.20261201.1-open-compute-r27.976935249-glibc228/workerd-linux-64.gz".to_owned(),
+        archive_sha256: "aa".repeat(32),
+        binary_sha256: "bb".repeat(32),
+    };
+    compat_target
+        .validate(&compat.source, &compat.release, "linux-x64")
+        .unwrap();
 
     assert_eq!(
         VisitorExpectation.to_string(),

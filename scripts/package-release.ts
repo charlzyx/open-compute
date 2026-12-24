@@ -58,6 +58,8 @@ try {
   // binary built on a current distribution does not start on the baseline.
   // cargo-zigbuild links against the baseline glibc stubs and a static libc++.
   const linux = pin.target.startsWith("linux-");
+  const glibc228 =
+    process.env.OPEN_COMPUTE_BUILD_PROFILE === "linux-x64-glibc228";
   const windows = pin.target.startsWith("windows-");
   const existingRustflags = process.env.RUSTFLAGS?.trim() ?? "";
   // Env RUSTFLAGS overrides .cargo/config.toml, so preserve caller flags
@@ -65,6 +67,11 @@ try {
   const hasStaticCrt = /(?:^|[=,\s])\+crt-static(?:[,\s]|$)/.test(
     existingRustflags,
   );
+  const cargoTarget = !linux
+    ? target
+    : glibc228
+      ? `${target}.2.28`
+      : `${target}.${LINUX_GLIBC_BASELINE}`;
   command(
     "cargo",
     [
@@ -73,7 +80,7 @@ try {
       "--release",
       "--timings",
       "--target",
-      linux ? `${target}.${LINUX_GLIBC_BASELINE}` : target,
+      cargoTarget,
       "-p",
       "open-compute-service",
       "--bin",
@@ -102,8 +109,13 @@ try {
   );
   const bytes = await readFile(source);
   if (linux) {
-    checkGlibcBaseline(bytes, "ocd");
-    checkGlibcBaseline(await readFile(pin.binary), "workerd");
+    if (glibc228) {
+      checkGlibcBaseline(bytes, "ocd", "2.28");
+      checkGlibcBaseline(await readFile(pin.binary), "workerd", "2.28");
+    } else {
+      checkGlibcBaseline(bytes, "ocd");
+      checkGlibcBaseline(await readFile(pin.binary), "workerd");
+    }
   }
   if (windows) {
     checkPeX64(bytes, "ocd.exe");

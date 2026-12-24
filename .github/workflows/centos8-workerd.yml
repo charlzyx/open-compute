@@ -1,0 +1,136 @@
+name: CentOS 8 workerd (glibc 2.28)
+
+on:
+  push:
+    branches: [centos8-compat]
+    paths:
+      - "packages/runtime/workerd.lock.json"
+      - "test/glibc-compat/Dockerfile"
+      - "test/glibc-compat/build-workerd.sh"
+      - "test/glibc-compat/check-elf.py"
+      - "test/glibc-compat/check-allocator.py"
+      - "test/glibc-compat/centos-smoke.py"
+      - "test/glibc-compat/worker.capnp"
+      - ".github/workflows/centos8-workerd.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish verified workerd-linux-64.gz to a GitHub Release on this fork
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: centos8-workerd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+      - name: Initialize pinned workerd submodule
+        run: |
+          set -euo pipefail
+          revision="$(python3 -c 'import json; print(json.load(open("packages/runtime/workerd.lock.json"))["revision"])')"
+          git submodule update --init --depth 1 third_party/workerd
+          if ! git -C third_party/workerd cat-file -e "${revision}^{commit}" 2>/dev/null; then
+            git -C third_party/workerd fetch --depth 1 origin "$revision"
+          fi
+          git -C third_party/workerd checkout --detach "$revision"
+      - name: Free GitHub runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h "$GITHUB_WORKSPACE"
+      - uses: actions/cache/restore@v4
+        id: bazel_cache
+        with:
+          path: |
+            .temp/glibc-compat/action-cache
+            .temp/glibc-compat/repository-cache
+          key: centos8-bazel-9.3.3-${{ hashFiles('test/glibc-compat/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            centos8-bazel-9.3.3-${{ hashFiles('test/glibc-compat/Dockerfile') }}-
+      - uses: docker/setup-buildx-action@v3
+      - name: Build LLVM 22.1.8 and Bazel 9.3.3 image on glibc 2.28
+        uses: docker/build-push-action@v6
+        with:
+          context: test/glibc-compat
+          file: test/glibc-compat/Dockerfile
+          load: true
+          tags: workerd-glibc228
+          cache-from: type=gha,scope=centos8-llvm22
+          cache-to: type=gha,mode=max,scope=centos8-llvm22
+      - name: Build pinned workerd for glibc 2.28 (system malloc)
+        run: |
+          set -euo pipefail
+          mkdir -p .temp/glibc-compat/evidence
+          docker run --rm \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/.temp/glibc-compat,target=/var/tmp/open-compute-glibc228" \
+            --workdir /workspace \
+            --env "COMPAT_RELEASE_REPO=https://github.com/${GITHUB_REPOSITORY}" \
+            workerd-glibc228 bash test/glibc-compat/build-workerd.sh
+      - name: Exercise rebuilt workerd in unmodified CentOS 8.2
+        run: python3 -B test/glibc-compat/centos-smoke.py
+      - name: Publish verified workerd binary to GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 -c 'import json; print(json.load(open(".temp/glibc-compat/evidence/workerd-glibc228.lock.json"))["release"])')"
+          ev=".temp/glibc-compat/evidence"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "$ev/workerd-linux-64.gz" \
+              "$ev/SHA256SUMS" \
+              "$ev/workerd-glibc228.lock.json" \
+              "$ev/elf.json" \
+              "$ev/centos82-smoke.json" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" \
+              "$ev/workerd-linux-64.gz" \
+              "$ev/SHA256SUMS" \
+              "$ev/workerd-glibc228.lock.json" \
+              "$ev/elf.json" \
+              "$ev/centos82-smoke.json" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "workerd $tag (CentOS 8 / glibc 2.28)" \
+              --notes "Built from pinned workerd source inside manylinux_2_28 (glibc 2.28, static libc++, system malloc) and smoke-tested in CentOS 8.2."
+          fi
+      - name: Prepare reusable Bazel caches
+        id: cache_files
+        if: always()
+        run: |
+          set -euo pipefail
+          for cache_dir in .temp/glibc-compat/action-cache .temp/glibc-compat/repository-cache; do
+            if [ -d "$cache_dir" ]; then
+              sudo chown -R "$(id -u):$(id -g)" "$cache_dir"
+              du -sh "$cache_dir"
+              echo 'present=true' >> "$GITHUB_OUTPUT"
+            fi
+          done
+          sudo chown -R "$(id -u):$(id -g)" .temp/glibc-compat/evidence || true
+      - uses: actions/cache/save@v4
+        if: always() && steps.cache_files.outputs.present == 'true'
+        with:
+          path: |
+            .temp/glibc-compat/action-cache
+            .temp/glibc-compat/repository-cache
+          key: centos8-bazel-9.3.3-${{ hashFiles('test/glibc-compat/Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: workerd-linux-x64-glibc228
+          path: .temp/glibc-compat/evidence/
+          if-no-files-found: warn
+          retention-days: 30

@@ -245,9 +245,19 @@ impl RuntimeLock {
                 "workerd lock must list at least one target",
             ));
         }
+        if self.source.compatibility_release_repository()?.is_some()
+            && (self.targets.len() != 1
+                || !self.targets.contains_key("linux-x64")
+                || !self.release.ends_with("-glibc228"))
+        {
+            return Err(PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "compatibility workerd pin must describe only the Linux x64 build",
+            ));
+        }
         for (name, target) in &self.targets {
             validate_target_name(name)?;
-            target.validate(&self.source.repository, &self.release, name)?;
+            target.validate(&self.source, &self.release, name)?;
         }
         Ok(())
     }
@@ -295,7 +305,7 @@ impl PyodideBundlePin {
 impl RuntimeTarget {
     fn validate(
         &self,
-        repository: &str,
+        source: &RuntimeSourcePin,
         release: &str,
         target_name: &str,
     ) -> Result<(), PlatformError> {
@@ -336,8 +346,11 @@ impl RuntimeTarget {
                 "archive URL must not contain a query or fragment",
             ));
         }
+        let release_repository = source
+            .compatibility_release_repository()?
+            .unwrap_or(source.repository.as_str());
         let expected_url = format!(
-            "{repository}/releases/download/{release}/{}",
+            "{release_repository}/releases/download/{release}/{}",
             self.archive_name
         );
         if self.archive_url != expected_url {
@@ -377,6 +390,47 @@ impl WorkersTypesPin {
 }
 
 impl RuntimeSourcePin {
+    pub(super) fn compatibility_release_repository(&self) -> Result<Option<&str>, PlatformError> {
+        let Some(profile) = self.build_inputs.get("compatibilityProfile") else {
+            return Ok(None);
+        };
+        let invalid = || {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "invalid compatibility workerd build provenance",
+            )
+        };
+        if profile != "linux-x64-glibc228" {
+            return Err(invalid());
+        }
+        let repo = self
+            .build_inputs
+            .get("compatibilityReleaseRepository")
+            .ok_or_else(invalid)?;
+        let url = Url::parse(repo).map_err(|_| invalid())?;
+        let parts = url.path_segments().ok_or_else(invalid)?.collect::<Vec<_>>();
+        if url.scheme() != "https"
+            || url.host_str() != Some("github.com")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || parts.len() != 2
+            || parts.iter().any(|segment| {
+                segment.is_empty()
+                    || segment.len() > 100
+                    || !segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            || repo.ends_with('/')
+        {
+            return Err(invalid());
+        }
+        Ok(Some(repo.as_str()))
+    }
+
     fn validate(&self) -> Result<(), PlatformError> {
         if self.repository != "https://github.com/elliothux/workerd" {
             return Err(PlatformError::new(

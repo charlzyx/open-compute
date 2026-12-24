@@ -48,13 +48,21 @@ function string(value: unknown): string {
   return value;
 }
 
-async function formalLock(): Promise<{
+async function formalLock(target = hostTarget()): Promise<{
   bytes: Buffer;
   lock: Record<string, unknown>;
 }> {
-  const bytes = await readFile(
-    join(repository, "packages/runtime/workerd.lock.json"),
-  );
+  const profile = process.env.OPEN_COMPUTE_BUILD_PROFILE;
+  if (
+    profile !== undefined &&
+    (profile !== "linux-x64-glibc228" || hostTarget() !== "linux-x64")
+  )
+    throw new Error("unsupported workerd build profile for this host");
+  const name =
+    profile && target === "linux-x64"
+      ? "workerd-glibc228.lock.json"
+      : "workerd.lock.json";
+  const bytes = await readFile(join(repository, "packages/runtime", name));
   return {
     bytes,
     lock: record(JSON.parse(bytes.toString("utf8")) as unknown),
@@ -73,12 +81,13 @@ export async function loadPin(target = hostTarget()) {
   ) {
     throw new Error("unsupported workerd target");
   }
-  const { bytes, lock } = await formalLock();
+  const { bytes, lock } = await formalLock(target);
   const entry = record(record(lock.targets)[target]);
   const source = record(lock.source);
   const sourceRepository = string(source.repository);
   const upstreamBase = string(source.upstreamBase);
   const buildInputs = record(source.buildInputs);
+  const compatibilityRepo = compatibilityReleaseRepository(buildInputs);
   for (const name of ["bazel", "target", "mode", "strip", "macosExecRustStrip"])
     string(buildInputs[name]);
   if (
@@ -109,12 +118,17 @@ export async function loadPin(target = hostTarget()) {
   const binarySha256 = string(entry.binarySha256);
   const expectedVersion = string(lock.expectedVersionOutput);
   const expectedName = `workerd-${target.replace("-x64", "-64")}.gz`;
+  const releaseRepository = compatibilityRepo ?? sourceRepository;
   if (
     lock.schemaVersion !== 4 ||
     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(release) ||
     archiveName !== expectedName ||
     archiveUrl !==
-      `${sourceRepository}/releases/download/${release}/${archiveName}` ||
+      `${releaseRepository}/releases/download/${release}/${archiveName}` ||
+    (compatibilityRepo !== undefined &&
+      (target !== "linux-x64" ||
+        !release.endsWith("-glibc228") ||
+        Object.keys(record(lock.targets)).length !== 1)) ||
     !/^[a-f0-9]{64}$/.test(archiveSha256) ||
     !/^[a-f0-9]{64}$/.test(binarySha256)
   ) {
@@ -148,6 +162,21 @@ export async function loadPin(target = hostTarget()) {
     catalogSha256,
     lockSha256: sha256(bytes),
   };
+}
+
+function compatibilityReleaseRepository(
+  inputs: Record<string, unknown>,
+): string | undefined {
+  if (inputs.compatibilityProfile === undefined) return undefined;
+  const repo = string(inputs.compatibilityReleaseRepository);
+  if (
+    inputs.compatibilityProfile !== "linux-x64-glibc228" ||
+    !/^https:\/\/github\.com\/[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(
+      repo,
+    )
+  )
+    throw new Error("invalid compatibility workerd build provenance");
+  return repo;
 }
 
 export async function loadPyodidePin() {

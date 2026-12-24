@@ -1,0 +1,135 @@
+name: CentOS 8 ocd (glibc 2.28)
+
+on:
+  push:
+    branches: [centos8-compat]
+    paths:
+      - "packages/runtime/workerd-glibc228.lock.json"
+      - "packages/runtime/caddy.lock.json"
+      - "crates/**"
+      - "packages/runtime/src/**"
+      - "packages/runtime/config.capnp"
+      - "scripts/**"
+      - "test/glibc-compat/ocd-smoke.py"
+      - "test/glibc-compat/check-elf.py"
+      - ".github/workflows/centos8-ocd.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish verified ocd-linux-x64-glibc228 to a GitHub Release on this fork
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Optional GitHub Release tag (defaults to centos8-glibc228-<date>-<shortsha>)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: centos8-ocd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-pin:
+    runs-on: ubuntu-24.04
+    outputs:
+      ready: ${{ steps.pin.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check glibc 2.28 workerd pin matches formal workerd revision
+        id: pin
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib
+          compat = pathlib.Path("packages/runtime/workerd-glibc228.lock.json")
+          formal = json.loads(pathlib.Path("packages/runtime/workerd.lock.json").read_text())
+          if not compat.exists():
+              print("ready=false")
+              raise SystemExit(0)
+          pin = json.loads(compat.read_text())
+          if pin.get("revision") != formal.get("revision"):
+              print("ready=false")
+              raise SystemExit(0)
+          print("ready=true")
+          PY
+
+  package:
+    needs: check-pin
+    if: ${{ needs.check-pin.outputs.ready == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      OPEN_COMPUTE_BUILD_PROFILE: linux-x64-glibc228
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          rust-cache-key: package-glibc228
+          rust-cache-target: target-release-glibc228
+          zig: "true"
+      - name: Install pyelftools for ELF ABI verification
+        run: python3 -m pip install --quiet pyelftools==0.33
+      - name: Verify embedded workerd and caddy ELF ABI <= glibc 2.28
+        run: |
+          set -euo pipefail
+          mkdir -p .temp/glibc-ocd
+          python3 test/glibc-compat/check-elf.py "$OPEN_COMPUTE_TEST_WORKERD" | tee .temp/glibc-ocd/workerd-elf.json
+          python3 test/glibc-compat/check-elf.py "$OPEN_COMPUTE_BUILD_CADDY" | tee .temp/glibc-ocd/caddy-elf.json
+      - name: Package self-contained ocd targeting glibc 2.28 via cargo-zigbuild
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-release-glibc228
+        run: |
+          set -euo pipefail
+          ./scripts/package-release.sh \
+            --dest "$GITHUB_WORKSPACE/.temp/glibc-ocd/ocd-linux-x64-glibc228" \
+            --archive "$OPEN_COMPUTE_BUILD_WORKERD_ARCHIVE" \
+            | tee .temp/glibc-ocd/package.json
+      - name: Verify packaged ocd ELF ABI <= glibc 2.28
+        run: |
+          set -euo pipefail
+          python3 test/glibc-compat/check-elf.py .temp/glibc-ocd/ocd-linux-x64-glibc228 \
+            | tee .temp/glibc-ocd/ocd-elf.json
+          (cd .temp/glibc-ocd && sha256sum ocd-linux-x64-glibc228 > SHA256SUMS)
+      - name: Exercise packaged ocd in unmodified Rocky Linux 8 and CentOS 8.2
+        run: |
+          python3 -B test/glibc-compat/ocd-smoke.py \
+            --binary .temp/glibc-ocd/ocd-linux-x64-glibc228 \
+            --evidence .temp/glibc-ocd/ocd-smoke.json
+      - name: Verify glibc baseline and packaging unit tests
+        run: node --test --test-name-pattern='glibc|Linux packaging|build inputs|wrong archives' test/release-tools.test.mjs
+      - name: Publish ocd binary to GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ]; then
+            tag="centos8-glibc228-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
+          fi
+          gh release create "$tag" \
+            .temp/glibc-ocd/ocd-linux-x64-glibc228 \
+            .temp/glibc-ocd/SHA256SUMS \
+            .temp/glibc-ocd/ocd-elf.json \
+            .temp/glibc-ocd/ocd-smoke.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "CentOS 8 / glibc 2.28 ocd (linux-x64)" \
+            --notes "Built via cargo-zigbuild targeting glibc 2.28 with pinned R27 glibc 2.28 workerd and smoke-tested on Rocky Linux 8 and CentOS 8.2."
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ocd-linux-x64-glibc228
+          path: .temp/glibc-ocd/
+          if-no-files-found: warn
+          retention-days: 30
