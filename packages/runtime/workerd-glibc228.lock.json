@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 4,
+  "release": "v1.20261201.1-open-compute-r27.976935249-glibc228",
+  "revision": "976935249a14daf08ef8bcc846695ae215611c12",
+  "expectedVersionOutput": "workerd 2026-12-01",
+  "systemCompatibilityDate": "2026-09-08",
+  "systemCompatibilityFlags": [
+    "experimental",
+    "service_binding_extra_handlers"
+  ],
+  "binaryMaximumCompatibilityDate": "2026-12-15",
+  "compatibilityCatalog": {
+    "schemaVersion": 1,
+    "sha256": "5164d3b3fc3a60c5ee2763ad0d5d3528c9e7da078aac65fed1fd5a18e3449668"
+  },
+  "processFlags": [
+    "--experimental"
+  ],
+  "pyodideBundle": {
+    "version": "314.0.6_2026-08-17_13",
+    "fileName": "pyodide_314.0.6_2026-08-17_13.capnp.bin",
+    "archiveName": "pyodide_314.0.6_2026-08-17_13.capnp.bin.gz",
+    "archiveSha256": "bba56d947f46bca4866c6c8aaad1e58485f5626f62124e93a39edee7d0b8c330",
+    "bundleSha256": "be7045d1b63520c23a26c4e895b77d5eedc53736db7bb45063caa3f8c8dc6a71"
+  },
+  "workersTypes": {
+    "version": "5.20261201.1",
+    "gitHead": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
+    "packageSha256": "a35b78f3d4d6c8d7f980a92ca4effd5510f18c2d6364145f62d0aee2014b9aef",
+    "astSha256": "6f7954aea43db25769c34591bf88c329af3bdd1afd7192ac4a201f671e6e2c65"
+  },
+  "workersSdk": {
+    "revision": "b1e0183c6755fc52e9a09739ddf768d582cd4e99",
+    "cfVersion": "1.0.0-rc.7",
+    "vitePluginVersion": "2.0.0-rc.8"
+  },
+  "targets": {
+    "linux-x64": {
+      "archiveName": "workerd-linux-64.gz",
+      "archiveUrl": "https://github.com/charlzyx/open-compute/releases/download/v1.20261201.1-open-compute-r27.976935249-glibc228/workerd-linux-64.gz",
+      "archiveSha256": "a729a6da20bf177aca7b4656b7ab6fadb15ba82372698894c6febcbad21b6bc7",
+      "binarySha256": "0759278236f9380829c59c618b354958a9345f43bb9ca5afcdca52e76c071f0f"
+    }
+  },
+  "source": {
+    "repository": "https://github.com/elliothux/workerd",
+    "upstreamBase": "d37a9a309131fec5c6c3a6ea6db15fe42904cd6a",
+    "buildInputs": {
+      "bazel": "9.3.3",
+      "target": "//src/workerd/server:workerd",
+      "mode": "opt",
+      "strip": "always",
+      "macosExecRustStrip": "none",
+      "pyodideBundleTarget": "//src/pyodide:pyodide.capnp.bin@rule@314.0.6",
+      "pyodideBundleArchive": "Bun 1.3.14 node:zlib gzipSync level 9; mtime 0; no filename; OS 255",
+      "privateContainerProtocol": "open-compute-container-protocol-v4",
+      "compatibilityProfile": "linux-x64-glibc228",
+      "compatibilityReleaseRepository": "https://github.com/charlzyx/open-compute",
+      "compatibilityBuilderSha256": "7aefda3754079713781de83625fb0981e15b195d90222d6fdab7c6e9f4a2e099",
+      "compatibilityBuildScriptSha256": "a63d6855d36ca8300807f253acdd0fb1b970caa7c3e106df9b6b1f0b833804a3",
+      "compatibilityProducerCommit": "3ecb9f7da665e11f92fc9a8f6e9c493fe5c1a3ae",
+      "originalRelease": "v1.20261201.1-open-compute-r27.976935249",
+      "allocator": "system",
+      "ioBackend": "rust-tokio"
+    }
+  }
+}
