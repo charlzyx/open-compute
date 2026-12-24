@@ -1,0 +1,19 @@
+.github/workflows/centos8-ocd.yml
+  s_a98474ec85615c::t_cd992e2f1bffee 117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "56a9f7bc15a42339c5e362cb3577520f57261baf",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
