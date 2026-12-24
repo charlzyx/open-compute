@@ -1,0 +1,23 @@
+crates/artifacts/src/local/fs_ops.rs
+  s_a98474ec85615c::t_6571ac29b4a3e0 513-515,521
+crates/storage/src/disk_admission.rs
+  s_a98474ec85615c::t_41c0b0b0d99b29 116
+crates/artifacts/src/local/filesystem.rs
+  s_a98474ec85615c::t_7335471a826d34 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "254d6aa148b5e2f4e0cc434e63e865a21685c327",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
