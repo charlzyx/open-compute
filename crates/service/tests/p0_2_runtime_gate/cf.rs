@@ -9,7 +9,7 @@ use hyper_util::rt::TokioExecutor;
 use std::panic::AssertUnwindSafe;
 use std::process::Output;
 
-const CF_VERSION: &str = "1.0.0-beta.12";
+const CF_VERSION: &str = "1.0.0-rc.7";
 const WORKER_NAME: &str = "cf-runtime-gate";
 const WORKFLOW_NAME: &str = "cf-runtime-gate-flow";
 const FIXTURE_SECRET: &str = "cf-runtime-gate-secret";
@@ -319,7 +319,8 @@ async fn verify_project(
             .map(|version| (version.version_number, version.state))
             .collect::<Vec<_>>()
     );
-    let output = String::from_utf8_lossy(&uploaded.stdout);
+    // cf reports upload progress, including the version ID, on stderr.
+    let output = String::from_utf8_lossy(&uploaded.stderr);
     let reported = output
         .lines()
         .filter_map(|line| {
@@ -331,7 +332,7 @@ async fn verify_project(
             })
         })
         .collect::<Vec<_>>();
-    assert_eq!(reported.len(), 1);
+    assert_eq!(reported.len(), 1, "stderr={output}");
     let candidate = reported[0];
     assert_ne!(candidate, first);
     let accepted = versions
@@ -457,7 +458,7 @@ fn write_project(project: &Path, account_id: &str) {
             "cf":catalog["cf"], "vite":catalog["vite"], "@cloudflare/vite-plugin":catalog["@cloudflare/vite-plugin"]
         }
     }).to_string()).unwrap();
-    std::os::unix::fs::symlink(root.join("node_modules"), project.join("node_modules")).unwrap();
+    common::link_dir(&root.join("node_modules"), &project.join("node_modules"));
     std::fs::write(project.join("vite.config.ts"), "import {cloudflare} from '@cloudflare/vite-plugin'; export default {plugins:[cloudflare({types:{generate:false}})]};").unwrap();
     std::fs::create_dir(project.join("xdg")).unwrap();
     let mut bindings = serde_json::Map::new();
@@ -569,7 +570,7 @@ impl CfCommand<'_> {
 fn fixed_cf() -> PathBuf {
     let root = repo_root();
     let lock = std::fs::read_to_string(root.join("bun.lock")).unwrap();
-    assert!(lock.contains("\"cf\": [\"cf@1.0.0-beta.12\""));
+    assert!(lock.contains("\"cf\": [\"cf@1.0.0-rc.7\""));
     let package = root.join("node_modules/cf");
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(package.join("package.json")).unwrap()).unwrap();

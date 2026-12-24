@@ -1165,8 +1165,6 @@ fn local_extension_migration_rejects_old_service_descriptors_atomically() {
 
 #[test]
 fn browser_migration_rejects_retained_worker_identity_without_mutation() {
-    use std::os::unix::fs::PermissionsExt;
-
     for retained in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite");
@@ -1196,7 +1194,7 @@ fn browser_migration_rejects_retained_worker_identity_without_mutation() {
                 .unwrap();
         }
         drop(connection);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::fs::chmod(&path, 0o600).unwrap();
         let before = std::fs::read(&path).unwrap();
         let result =
             ControlDb::preflight_migrations(&path, 100, &DeterministicClock::new(UNIX_EPOCH));
@@ -1245,6 +1243,11 @@ fn v18_system_dashboard_is_removed_without_changing_tenant_data() {
         .unwrap();
     let mut tenant = None;
     for ownership in ["system", "tenant"] {
+        let loader_schema_version = if ownership == "system" {
+            2
+        } else {
+            crate::worker_repository::LOADER_SCHEMA_VERSION
+        };
         let worker = open_compute_core::WorkerId::generate();
         let version = open_compute_core::VersionId::generate();
         let deployment = open_compute_core::DeploymentId::generate();
@@ -1266,9 +1269,9 @@ fn v18_system_dashboard_is_removed_without_changing_tenant_data() {
                 "INSERT INTO worker_versions
              (id, worker_id, version_number, content_kind, state, worker_code_sha256,
               loader_schema_version, compatibility_date, compatibility_flags_json, created_at_ms)
-             VALUES(?1, ?2, 1, 'assets_only', 'staging', zeroblob(32), 2,
+             VALUES(?1, ?2, 1, 'assets_only', 'staging', zeroblob(32), ?3,
                     '2026-10-01', X'5B5D', 1)",
-                params![version, worker],
+                params![version, worker, loader_schema_version],
             )
             .unwrap();
         connection.execute(

@@ -26,6 +26,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
 use serde_json::{Value, json};
 use std::io::Write as _;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -343,21 +344,29 @@ async fn p2_chain_preserves_queue_handoff_frozen_workflow_and_due_work_across_si
         0
     );
     drop(store);
-    assert!(
-        Command::new("/bin/kill")
-            .args(["-TERM", &process.0.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(exit) = process.0.try_wait().unwrap() {
-            assert!(exit.success());
-            break;
+    #[cfg(unix)]
+    {
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &process.0.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(exit) = process.0.try_wait().unwrap() {
+                assert!(exit.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "ocd did not stop");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(Instant::now() < deadline, "ocd did not stop");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    #[cfg(windows)]
+    {
+        let _ = process.0.kill();
+        let _ = process.0.wait();
     }
     assert!(tokio::net::TcpStream::connect(public).await.is_err());
     assert!(tokio::net::TcpStream::connect(admin).await.is_err());
@@ -379,14 +388,6 @@ fn configure_crash_recovery(config: &std::path::Path) {
         .open(config)
         .unwrap();
     writeln!(file, "\n[scheduler]\nclaim_lease_ms=6000\ndispatch_timeout_ms=5000\nlease_guard_ms=1000\nshutdown_drain_ms=2000").unwrap();
-    // This Gate validates crash recovery, not the independent disk-pressure path.
-    // Keep it isolated from unrelated host-volume utilization while retaining a
-    // fail-closed stop-writes threshold inside the supported hard bounds.
-    writeln!(
-        file,
-        "\n[durable_objects]\ndisk_high_watermark_percent=98\ndisk_stop_writes_percent=99"
-    )
-    .unwrap();
     // Restart with the same product policy that froze resource authority during setup.
     for (section, policy) in [
         (

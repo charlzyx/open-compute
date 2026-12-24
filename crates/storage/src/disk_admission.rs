@@ -38,7 +38,7 @@ impl DiskAdmission {
 
     /// Capture one immutable decision input from current host and staging state.
     pub fn snapshot(&self, data_dir: &DataDir) -> Result<AdmissionSnapshotV1, PlatformError> {
-        let stat = rustix::fs::statvfs(data_dir.root()).map_err(|_| {
+        let (filesystem_free_bytes, _) = filesystem_space(data_dir.root()).map_err(|_| {
             PlatformError::new(
                 ErrorCode::StoragePressure,
                 "data directory free space could not be measured",
@@ -55,7 +55,7 @@ impl DiskAdmission {
         })?;
         Ok(AdmissionSnapshotV1 {
             schema_version: 1,
-            filesystem_free_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+            filesystem_free_bytes,
             soft_reserve_bytes: self.soft_reserve_bytes,
             hard_reserve_bytes: self.hard_reserve_bytes,
             emergency_reserve_bytes: self.emergency_reserve_bytes,
@@ -109,13 +109,25 @@ impl DiskAdmission {
     }
 }
 
+pub(crate) fn filesystem_space(path: &Path) -> std::io::Result<(u64, u64)> {
+    open_compute_host::filesystem_space(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn filesystem_space_from_stat(stat: &rustix::fs::StatVfs) -> (u64, u64) {
+    (
+        stat.f_bavail.saturating_mul(stat.f_frsize),
+        stat.f_blocks.saturating_mul(stat.f_frsize),
+    )
+}
+
 fn owned_tree_bytes(root: &Path) -> Result<u64, PlatformError> {
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(_) => return Err(staging_invalid()),
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if open_compute_host::is_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(staging_invalid());
     }
     let mut pending = vec![root.to_path_buf()];
@@ -132,7 +144,7 @@ fn owned_tree_bytes(root: &Path) -> Result<u64, PlatformError> {
             let metadata =
                 std::fs::symlink_metadata(entry.path()).map_err(|_| staging_invalid())?;
             let kind = metadata.file_type();
-            if kind.is_symlink() {
+            if open_compute_host::is_reparse_point(&metadata) {
                 return Err(staging_invalid());
             }
             if kind.is_dir() {

@@ -377,8 +377,7 @@ impl<'a> WorkerRepository<'a> {
                 .prepare(
                     "SELECT d.id, d.worker_id, (SELECT instance_id FROM instance_identity)
                      FROM worker_versions d JOIN workers w ON w.id = d.worker_id
-                     WHERE w.ownership = 'tenant'
-                       AND d.state IN ('ready', 'rejected')
+                     WHERE d.state IN ('ready', 'rejected')
                        AND d.created_at_ms <= ?1
                        AND NOT EXISTS (
                          SELECT 1 FROM worker_deployments active

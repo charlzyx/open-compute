@@ -71,17 +71,8 @@ const { handleDispatch, validateDurableObjectClass } = await importRuntime(
 
 test("runtime exceptions containing bundle vocabulary stay sanitized runtime failures", async () => {
   const key = `${instanceId}/${workerId}/${versionId}`;
-  const dispatch = (fetch, validation = false) => {
-    const loader = {
-      get() {
-        return {
-          getEntrypoint() {
-            return { fetch };
-          },
-        };
-      },
-    };
-    return handleDispatch(
+  const dispatch = (fetch, validation = false) =>
+    handleDispatch(
       request(key),
       {
         RUNTIME_SOURCE: {
@@ -94,15 +85,19 @@ test("runtime exceptions containing bundle vocabulary stay sanitized runtime fai
             }),
         },
         // This test exercises an already-loaded deployment; assembly has separate coverage.
-        TENANT_ISOLATE_ADMISSION: "48",
-        TENANT_NAMESPACE_COUNT: "1",
-        LOADER: loader,
-        WORKER_LOADER_FACTORY: { getPrivate: () => loader },
+        LOADER: {
+          get() {
+            return {
+              getEntrypoint() {
+                return { fetch };
+              },
+            };
+          },
+        },
       },
       {},
       validation,
     );
-  };
   for (const message of [
     "Traceback: /session/metadata/python_modules/workers/asgi.py\nRuntimeError: private-secret",
     "unexpected syntax in application input: private-secret",
@@ -178,11 +173,6 @@ test("runtime exceptions containing bundle vocabulary stay sanitized runtime fai
     );
     assert.equal(error.cloudflareCode, validation ? 10021 : 1102);
   }
-  const capacity = await dispatch(async () => {
-    throw new Error("WorkerLoader cache capacity exceeded.");
-  });
-  assert.equal(capacity.status, 429);
-  assert.equal((await capacity.json()).error.code, "SERVICE_LIMIT_EXCEEDED");
   for (const [code, status] of [
     ["SERVICE_BINDING_DENIED", 403],
     ["SERVICE_TARGET_NOT_READY", 503],
@@ -215,26 +205,15 @@ test("runtime exceptions containing bundle vocabulary stay sanitized runtime fai
   }
 });
 
-test("warm runtime dispatch revalidates integrity and rejects stale route generations", async () => {
+test("warm runtime snapshots are reused until the route generation changes", async () => {
   const key = `${instanceId}/${workerId}/${versionId}`;
   const digest = "b".repeat(64);
   let generation = 7;
   let fetches = 0;
-  let dispatches = 0;
-  let corrupted = false;
   const env = {
-    TENANT_ISOLATE_ADMISSION: "48",
-    TENANT_NAMESPACE_COUNT: "1",
     RUNTIME_SOURCE: {
       fetch: async () => {
         fetches += 1;
-        if (corrupted)
-          return new Response(null, {
-            status: 500,
-            headers: {
-              "x-open-compute-error-code": "VERSION_INVARIANT_VIOLATION",
-            },
-          });
         return Response.json({
           loaderKey: key,
           workerCodeSha256: digest,
@@ -247,19 +226,9 @@ test("warm runtime dispatch revalidates integrity and rejects stale route genera
       get() {
         return {
           getEntrypoint() {
-            return {
-              fetch: async () => {
-                dispatches += 1;
-                return new Response("ok");
-              },
-            };
+            return { fetch: async () => new Response("ok") };
           },
         };
-      },
-    },
-    WORKER_LOADER_FACTORY: {
-      getPrivate() {
-        return env.LOADER;
       },
     },
   };
@@ -274,25 +243,10 @@ test("warm runtime dispatch revalidates integrity and rejects stale route genera
   };
   assert.equal((await call(7)).status, 200);
   assert.equal((await call(7)).status, 200);
-  assert.equal(fetches, 2);
+  assert.equal(fetches, 1);
   generation = 8;
   assert.equal((await call(8)).status, 200);
-  assert.equal(fetches, 3);
-  const stale = await call(7);
-  assert.equal(stale.status, 500);
-  assert.equal((await stale.json()).error.code, "VERSION_INVARIANT_VIOLATION");
-  assert.equal(dispatches, 3);
-  corrupted = true;
-  const tampered = await call(8);
-  assert.equal(tampered.status, 500);
-  assert.equal(
-    (await tampered.json()).error.code,
-    "VERSION_INVARIANT_VIOLATION",
-  );
-  assert.equal(dispatches, 3);
-  corrupted = false;
-  assert.equal((await call(8)).status, 200);
-  assert.equal(dispatches, 4);
+  assert.equal(fetches, 2);
   const beforeValidation = fetches;
   await call(8, true);
   await call(8, true);
@@ -304,18 +258,6 @@ test("DO admission awaits loading and rejects failed or malformed host validatio
   const invoke = (fetch) => {
     const input = request(key);
     input.headers.set("x-open-compute-entrypoint", "Named");
-    const loader = {
-      get() {
-        return {
-          getDurableObjectClass() {
-            assert.fail("a lazy class handle is not admission proof");
-          },
-          getEntrypoint() {
-            return { fetch };
-          },
-        };
-      },
-    };
     return validateDurableObjectClass(input, {
       RUNTIME_SOURCE: {
         fetch: async () =>
@@ -326,10 +268,18 @@ test("DO admission awaits loading and rejects failed or malformed host validatio
             contentKind: "worker",
           }),
       },
-      TENANT_ISOLATE_ADMISSION: "48",
-      TENANT_NAMESPACE_COUNT: "1",
-      LOADER: loader,
-      WORKER_LOADER_FACTORY: { getPrivate: () => loader },
+      LOADER: {
+        get() {
+          return {
+            getDurableObjectClass() {
+              assert.fail("a lazy class handle is not admission proof");
+            },
+            getEntrypoint() {
+              return { fetch };
+            },
+          };
+        },
+      },
     });
   };
   const load = Promise.withResolvers();

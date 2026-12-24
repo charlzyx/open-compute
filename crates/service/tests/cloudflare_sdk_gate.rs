@@ -1,7 +1,9 @@
-//! Official Cloudflare SDK 7.2.0 against one ready production `ocd` process.
+//! Official Cloudflare SDK 7.5.0 against one ready production `ocd` process.
 
 #![cfg(feature = "test-support")]
 
+#[path = "common/mod.rs"]
+mod common;
 #[allow(
     dead_code,
     reason = "this Gate reuses only the process half of the shared fixture"
@@ -22,12 +24,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const SDK_VERSION: &str = "7.2.0";
+const SDK_VERSION: &str = "7.5.0";
 const TOKEN: &str = platform_process::ADMIN_TOKEN;
 const DEPLOYER_TOKEN: &str = "p6-cloudflare-sdk-deployer-token";
 const READ_ONLY_TOKEN: &str = "p6-cloudflare-sdk-read-only-token";
@@ -152,8 +153,7 @@ fn append_role_tokens(root: &Path) {
 }
 
 fn write_token(path: &Path, value: &str) {
-    fs::write(path, format!("{value}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(path, format!("{value}\n"), 0o600);
 }
 
 fn seed_worker_and_workflow(storage: &PlatformStorage) {
@@ -233,7 +233,7 @@ fn seed_worker_and_workflow(storage: &PlatformStorage) {
 fn fixed_cloudflare_sdk() -> PathBuf {
     let root = repo_root();
     let lock = fs::read_to_string(root.join("bun.lock")).unwrap();
-    assert!(lock.contains("\"cloudflare\": [\"cloudflare@7.2.0\""));
+    assert!(lock.contains("\"cloudflare\": [\"cloudflare@7.5.0\""));
     let prefix = format!("cloudflare@{SDK_VERSION}");
     let mut installs = fs::read_dir(root.join("node_modules/.bun"))
         .expect("locked Bun dependencies must already be installed")

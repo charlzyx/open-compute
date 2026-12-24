@@ -43,6 +43,15 @@ CI 的 `test/containers-fixture/with-ci-linux-engine.sh` 只用于 GitHub Action
 Dashboard 的 Browser Run 绑定测试：启动配置了 Browser Run 的隔离 ocd，设置 `OPEN_COMPUTE_DASHBOARD_E2E_BASE_URL` 为其 `/operator/` 地址
 和 `OPEN_COMPUTE_TEST_BROWSER`，运行 `bun run --filter @open-compute/dashboard test:e2e worker-browser-binding.spec.ts`。
 
+Dashboard 的外部代理 Worker origin 测试使用已安装的 Playwright Firefox 和 `curl`。在仓库根目录运行下列命令，依次传入带 `test-support` 和嵌入式 Dashboard 的 ocd、固定版本的 Caddy 和 NSS 的 `certutil`。
+
+```sh
+apps/dashboard/scripts/run-e2e.sh --external-proxy \
+  target/debug/ocd .temp/runtime-inputs/caddy/caddy "$(command -v certutil)"
+```
+
+日志保存在 `.temp/ep-*/`。
+
 ## 运行 Gate
 
 `test/gate.py` 需要 Python 3.11+。macOS 上它自动经 `caffeinate -is` 运行。
@@ -149,6 +158,14 @@ python3 -B -m unittest discover -s test/install-lifecycle
 
 真实场景只在一次性主机设置 `OPEN_COMPUTE_INSTALL_TEST_DISPOSABLE=1` 后运行；见 runner 的 `--help`。不兼容的 pre-1.0 升级须设置 `UPGRADE_REJECT_CODE`/`UPGRADE_REJECT_REASON` 并写入版本说明。
 
+`test/distro-smoke/run.py` 检查一个 Linux ocd 在 glibc 基线发行版上可用：在 Rocky Linux 9 和 Ubuntu 22.04 容器中
+用 `install.sh` 从 `file://` release fixture 安装，以非 root 用户启动 daemon 并部署 Worker；Rocky Linux 8 必须在下载前被拒绝。
+需要本机 Docker；目标架构取自 binary：
+
+```sh
+python3 -I -B test/distro-smoke/run.py --binary /abs/ocd-vX.Y.Z-linux-arm64 --evidence /abs/report.json
+```
+
 ## 完整检查与最终验收
 
 Rust 命令直接使用 `cargo`。
@@ -157,7 +174,7 @@ Rust 命令直接使用 `cargo`。
 cargo fmt --all --check
 ./test/check-rust-clippy.sh
 RUSTFLAGS='-D warnings' cargo check --workspace --no-default-features
-cargo +1.98.0 check --workspace --all-targets
+cargo +1.100.1 check --workspace --all-targets
 ./test/check-boundaries.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_gate.py'
 ./test/check-production.py
@@ -167,10 +184,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_gate.py'
 
 - `./test/coverage.sh` 要求 Rust 行覆盖率不低于 90.00%，报告在 `target/llvm-cov/{html/index.html,lcov.info,summary.json}`。
   缺少 cargo-llvm-cov 时运行 `brew install cargo-llvm-cov` 或 `cargo install cargo-llvm-cov --locked`。
-- Release 将 coverage 分为四片：`./test/coverage.sh --shard 1/4 --jobs 2`，其余片分别使用 `2/4`、`3/4`、`4/4`。
+- Release 将 coverage 分为六片：`./test/coverage.sh --shard 1/6 --jobs 2`，其余片分别使用 `2/6` 至 `6/6`。
   `test/gate.py` 定义唯一分区；新 Cargo 目标未分配时，分区检查失败。
   每片在 `.temp/coverage/run-*` 保留原始 profile、本片测试的精确 object 和共享子进程 binary。
-  用 `./test/coverage.sh merge <run-1> <run-2> <run-3> <run-4>` 合并四片，合并后才检查 90.00% 门槛。
+  用 `./test/coverage.sh merge <run-1> … <run-6>` 合并六片，合并后才检查 90.00% 门槛。
   merge 只需要相同 Rust toolchain 的 LLVM 工具，不构建，也不需要 runtime 输入。
 - coverage 排除 `tests/**`、`src/tests.rs`、`src/**/*_tests.rs`、`src/mock_s3.rs` 和 supervisor fixture。不要把生产代码移进排除路径。
 - `./test/check-production.py` 构建不含 `test-support` 的二进制并扫描测试标记。
@@ -179,7 +196,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test -p 'test_gate.py'
 
 - 长构建和 Gate 前后检查空闲空间和 `docker system df -v`。
 - 本任务的可丢弃数据不超过 32 GiB。
-- Durable Objects 在磁盘用量达到 95% 时拒绝新对象，因此测试数据所在文件系统要保留超过总容量 5% 的空闲。
+- Durable Objects 在数据目录所在文件系统的可用空间低于 `disk_stop_writes_free_bytes` 时拒绝新对象。磁盘压力测试使用固定读数，创建对象的 Gate fixture 使用较小的字节预留值。
 - Docker 容器用 `--rm`，卷要有明确归属，结束后删除。不要运行全局 `docker prune`。
 
 ## 日志与保留证据

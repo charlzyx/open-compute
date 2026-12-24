@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, centos8-compat]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -101,9 +101,9 @@ jobs:
       - name: no-default-features
         if: matrix.suite == 'core'
         run: cargo check --workspace --no-default-features
-      - name: Rust 1.98 workspace and target compile check
+      - name: Rust 1.100.1 workspace and target compile check
         if: matrix.suite == 'core'
-        run: cargo +1.98.0 check --workspace --all-targets
+        run: cargo +1.100.1 check --workspace --all-targets
       - name: metadata
         if: matrix.suite == 'core'
         run: cargo metadata --no-deps --format-version 1
@@ -118,6 +118,39 @@ jobs:
         run: ./test/check-boundaries.sh
       - name: Show compiler cache statistics
         if: always() && env.RUSTC_WRAPPER == 'sccache'
+        run: sccache --show-stats
+
+  windows-check:
+    needs: [failfast, fixture-images]
+    if: needs.failfast.outputs.scope == 'full'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+      - uses: ./.github/actions/setup-open-compute
+        with:
+          sccache: "true"
+          rust-cache-key: windows-check
+      - uses: ./.github/actions/prepare-container-fixture-images
+      - name: Build and typecheck current runtime and tooling assets
+        shell: bash
+        run: bun run build
+      - name: Windows distribution contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          node --test test/windows-distribution.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Windows workspace compile check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo check --locked --workspace --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Show compiler cache statistics
+        if: always() && env.RUSTC_WRAPPER == 'sccache'
+        shell: pwsh
         run: sccache --show-stats
 
   product-gates:
@@ -268,6 +301,7 @@ jobs:
         failfast,
         fixture-images,
         checks,
+        windows-check,
         product-gates,
         frontend-checks,
         docs-checks,
@@ -292,6 +326,7 @@ jobs:
             full)
               test "${{ needs.fixture-images.result }}" = success
               test "${{ needs.checks.result }}" = success
+              test "${{ needs.windows-check.result }}" = success
               ;;
             frontend) test "${{ needs.frontend-checks.result }}" = success ;;
             docs) test "${{ needs.docs-checks.result }}" = success ;;

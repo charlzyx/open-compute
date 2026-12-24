@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
@@ -247,6 +248,7 @@ fn request(method: Method, uri: &str, body: Body) -> Request<Body> {
         .unwrap()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn active_script_management_routes_project_and_mutate_day1_state() {
     let (_temp, _mock, state, account, storage) =
@@ -545,8 +547,11 @@ async fn active_script_management_routes_project_and_mutate_day1_state() {
 
 struct SeededScript {
     worker: WorkerRecord,
+    #[cfg(unix)]
     version: VersionId,
+    #[cfg(unix)]
     replacement: VersionId,
+    #[cfg(unix)]
     deployment: open_compute_core::DeploymentId,
 }
 
@@ -615,6 +620,7 @@ fn seed_script_versions(
     repo.mark_ready(version, 3).unwrap();
     repo.promote(account, worker.id, version, None, RequestId::generate(), 4)
         .unwrap();
+    #[cfg(unix)]
     let deployment = repo
         .get_worker(account, worker.id)
         .unwrap()
@@ -671,8 +677,11 @@ fn seed_script_versions(
 
     SeededScript {
         worker,
+        #[cfg(unix)]
         version,
+        #[cfg(unix)]
         replacement,
+        #[cfg(unix)]
         deployment,
     }
 }
@@ -689,6 +698,7 @@ fn empty_cron_config() -> NewCronConfig {
     }
 }
 
+#[cfg(unix)]
 async fn exercise_settings_and_delete(
     app: &Router,
     prefix: &str,
@@ -786,6 +796,45 @@ async fn exercise_settings_and_delete(
         assert!(!response.status().is_success());
     }
 
+    let bulk_body = r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#;
+    for (suffix, body, content_types) in [
+        ("/secrets-bulk", bulk_body, &[][..]),
+        ("/secrets-bulk", bulk_body, &["text/plain"][..]),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json-patch+json"][..],
+        ),
+        (
+            "/secrets-bulk",
+            bulk_body,
+            &["application/json", "application/merge-patch+json"][..],
+        ),
+        (
+            "/script-settings",
+            "{}",
+            &["application/merge-patch+json"][..],
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("{prefix}{suffix}"))
+            .header(header::AUTHORIZATION, "Bearer deployer-token");
+        for &content_type in content_types {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{suffix}: {content_types:?}"
+        );
+    }
+
     for (method, suffix, body, content_type) in [
         (
             Method::POST,
@@ -808,7 +857,13 @@ async fn exercise_settings_and_delete(
         (
             Method::PATCH,
             "/secrets-bulk",
-            r#"{"secrets":{"TOKEN":null},"version_tags":{}}"#,
+            bulk_body,
+            "application/merge-patch+json",
+        ),
+        (
+            Method::PATCH,
+            "/secrets-bulk",
+            bulk_body,
             "application/json",
         ),
         (
@@ -1020,7 +1075,9 @@ async fn beta_worker_delete_resolves_public_identity_and_enforces_authority() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }
 
+#[cfg(unix)]
 mod completed_request_delete;
+#[cfg(unix)]
 mod workflow_delete;
 
 #[tokio::test]

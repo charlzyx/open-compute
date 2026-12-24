@@ -17,23 +17,6 @@ def job(source, name):
 
 
 class ImageWorkflowTests(unittest.TestCase):
-    def test_fork_packages_wait_for_both_native_image_artifacts(self):
-        source = (ROOT / '.github/workflows/fork-ocd-artifacts.yml').read_text()
-        producer = job(source, 'fixture-images')
-        self.assertIn('uses: ./.github/workflows/container-images.yml', producer)
-        self.assertNotIn('arm64: false', producer)
-        body = job(source, 'package')
-        self.assertRegex(body, r'needs: [^\n]*fixture-images')
-        self.assertEqual(body.count(PREPARE), 1)
-        self.assertLess(body.index('uses: ./.github/actions/setup-open-compute'),
-                        body.index(PREPARE))
-        self.assertLess(body.index(PREPARE), body.index('./scripts/package-release.sh'))
-        for target in ('linux-x64', 'linux-arm64', 'darwin-arm64'):
-            self.assertIn('target: ' + target, body)
-        self.assertNotIn('setup-container-fixture-engine', body)
-        self.assertNotIn('with-ci-broker.py', body)
-        self.assertNotIn('with-ci-macos-engine.py', body)
-
     def test_each_build_consumer_waits_for_current_run_images(self):
         for workflow, names in [('ci.yml', ('checks', 'product-gates')),
                                 ('release.yml', ('coverage-shards', 'package-other', 'ai-search-qualification',
@@ -95,16 +78,16 @@ class ImageWorkflowTests(unittest.TestCase):
                 self.assertNotRegex(source, r'\bmbx\b|MBX_|mr-boxington|rust-cache-backend')
         setup = (ROOT / '.github/actions/setup-open-compute/action.yml').read_text()
         self.assertNotIn('Intel', setup)
-        self.assertIn('toolchain: 1.98.0', setup)
+        self.assertIn('toolchain: 1.100.1', setup)
         self.assertIn('Cache Cargo downloads', setup)
         self.assertIn('cargo build --locked', (ROOT / 'test/gateway/runtime.Dockerfile').read_text())
 
     def test_release_requires_full_linux_workspace_and_coverage(self):
         source = (ROOT / '.github/workflows/release.yml').read_text()
         coverage = job(source, 'coverage-shards')
-        command = './test/coverage.sh --shard ${{ matrix.shard }}/4 --jobs 2'
+        command = './test/coverage.sh --shard ${{ matrix.shard }}/6 --jobs 2'
         self.assertIn(command, coverage)
-        self.assertIn('shard: [1, 2, 3, 4]', coverage)
+        self.assertIn('shard: [1, 2, 3, 4, 5, 6]', coverage)
         self.assertIn('needs: [failfast, fixture-images]', coverage)
         self.assertIn('./test/coverage.sh merge', job(source, 'coverage'))
         self.assertNotIn('\n  integration:', source)
@@ -131,7 +114,7 @@ class ImageWorkflowTests(unittest.TestCase):
         linux = job(source, 'package-linux-x64')
         self.assertIn('target: linux-x64', linux)
         self.assertIn('steps: *package-steps', linux)
-        self.assertIn('needs: [failfast, package-linux-x64, package-other]', job(source, 'package'))
+        self.assertIn('needs: [failfast, package-linux-x64, package-other, package-windows-x64]', job(source, 'package'))
 
 if __name__ == '__main__':
     unittest.main()

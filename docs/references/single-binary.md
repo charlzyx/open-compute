@@ -1,14 +1,14 @@
 # 单二进制分发与部署
 
-当前正式 lock 固定用户 fork `2ff33d645813e1d6253f44ec312d75ee70153912`，
-Release 为 `v1.20260930.0-open-compute-r25.2ff33d645`，见[workerd 方案](../workerd/README.md)。
-R25 的四平台原生资格与不可变 Release 的 10 项资产校验已通过；私有 Container 协议为 v4。
+当前正式 lock 固定用户 fork `8c3699444017902d9079d14e61eb6e81410c8262`，
+Release 为 `v1.20260930.0-open-compute-r26.8c3699444`，见[workerd 方案](../workerd/README.md)。
+R26 的四平台原生资格与不可变 Release 的 10 项资产校验已通过；私有 Container 协议为 v4。
 真实产品、完整 coverage、最终 Gate 和三宿主发行包的当前结果见 [P23 记录](../implemented/p23-cloudflare-containers.md)。
 三个正式产品平台加 macOS Intel 手动输入的 archive/binary 摘要、upstream base 与构建输入统一记录于 lock。
 四个平台的 gzip 由 workerd fork 的 GitHub Release 托管，lock 固定 URL、archive/binary digest 与构建身份；macOS Intel
 仍不进入官方 `ocd` release。Caddy 使用独立的 `elliothux/open-compute-caddy` 源码 submodule、Release 与
 [`caddy.lock.json`](../../packages/runtime/caddy.lock.json)，不与 `ocd` 产品 Release 混用。
-平台无关的 Pyodide `314.0.6_2026-08-17_6` Cap'n Proto bundle 以固定 gzip 保存在
+平台无关的 Pyodide `314.0.6_2026-08-17_13` Cap'n Proto bundle 以固定 gzip 保存在
 `share/pyodide/` 并由同一 lock 记录压缩与解压 SHA-256；它同样通过 Git LFS 进入构建输入。
 
 macOS 的文档解析功能完整保留，但解析子进程尚无可强制执行的内存硬上限。
@@ -25,25 +25,6 @@ Open Compute 只有一种生产发行形式：按平台构建的单个 `ocd` 可
 可选 Browser Run 使用 operator 安装的完整 `chrome-headless-shell`，不嵌入 `ocd`，也不改变正式 workerd/Caddy 的内嵌契约。
 managed 使用 Chrome 原生 sandbox 和平台 CDP 权限边界，不叠加外层 sandbox；安装与实例配置见
 [首次启动手册](runbooks/install-and-first-start.md)。外部 CDP 模式由 operator 管理浏览器进程及其访问权限。
-
-## 租户请求准入
-
-`OPEN_COMPUTE_TENANT_ISOLATE_ADMISSION` 设置每个 Loader 的总并发准入数，默认值为 48。
-`OPEN_COMPUTE_TENANT_NAMESPACE_COUNT` 设置命名空间数量，默认值为 1，允许范围为 1–32。
-单命名空间允许 1–64 个在途请求；多命名空间每片最多 48 个，总数不应超过分片数乘以 48。
-1024 请求的显式测试配置为 `OPEN_COMPUTE_TENANT_ISOLATE_ADMISSION=1024` 与
-`OPEN_COMPUTE_TENANT_NAMESPACE_COUNT=32`。更改后须重启 `ocd`；同一进程的所有实例使用该配置。
-空值、非整数、范围外的值和超过分片容量的准入数会使配置编译失败。
-这些值仅传给系统 Loader，不进入租户 `env`。
-
-每片的等待请求按 FIFO 顺序执行。Loader 在有空位的分片中选择最早等待的请求，
-使热点分片不阻塞空闲分片。每个等待请求保留自己的计时器；每个 Loader 最多保留 256 个等待请求。
-超过队列容量返回 `SERVICE_LIMIT_EXCEEDED`。
-
-这些值不限制已注册 Worker 的数量。底层每个命名空间仍最多缓存 64 个 named isolate；
-32 片最多可缓存 2048 个，缓存只在容量不足时淘汰闲置项。本配置不提供全局 LRU 或按字节自动驱逐。
-启用多片会增加闲置缓存驻留量；operator 应按宿主或 cgroup 的实际配额监测内存并保留余量。
-1024 个轻量夹具通过不代表完整 OCD、KV 或其他业务代码具有相同内存需求。
 
 ## 内嵌内容
 
@@ -64,14 +45,14 @@ TS 源码、Bun、Node、Rolldown、用户 bundle、数据库、master key、S3 
 授权边界见根 [AGENTS.md](../../AGENTS.md#working-here)。复用已验证输入，下载和发行包装须有明确授权；
 它们不属于默认本地检查。打包/部署确认所需信息见[发布流程](releasing.md)。
 
-构建机器需要 Rust 1.98、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
+构建机器需要 Rust 1.100.1、Bun 1.3.14、Git LFS 和锁定的 workspace 依赖。
 每个目标嵌入自己的 archive；不能把一个二进制横跨 OS/CPU 使用。
 当前正式目标为 Darwin ARM64、Linux GNU ARM64/x64。
 
 ### Windows 和 macOS Intel 手动编译
 
 这两个平台不进入官方 `ocd` release 矩阵，也不会出现在 GitHub Release。维护者需要在目标机安装
-Rust 1.98、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
+Rust 1.100.1、Bun 1.3.14 和 Git LFS，按 lock 显式准备匹配输入，再完成 `ocd` 编译、启动与 Gate 验证。
 macOS Intel 可使用 lock 中的 `darwin-x64` archive。Windows 需要使用适用的 Rust target
 和本机编译的 workerd；仓库不提供 Windows 的预构建 archive、交叉编译配置或兼容性保证。
 
@@ -143,7 +124,7 @@ ocd（用户下载的唯一文件）
   ├─ OCD_DIR/cache/packages/<payload-sha256>/
   │    ├─ workerd
   │    ├─ caddy
-  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_6.capnp.bin
+  │    ├─ pyodide-bundle-cache/pyodide_314.0.6_2026-08-17_13.capnp.bin
   │    └─ runtime/{workerd.lock.json,config.capnp,dist/...}
   ├─ INSTANCE_DIR/runtime/config.*           # 每实例编译配置、lease 与 staging
   ├─ INSTANCE_DIR/tessdata/<contract-sha256>/ # OCR 语言资产，逐项复验
@@ -169,7 +150,21 @@ support bundle 不采集输入文档、Markdown、pipe 或 child stderr 正文�
 运行时磁盘会产生独立文件；“单二进制”指分发物，不指单进程或零磁盘写入。
 data-dir 与 macOS staging 所在文件系统应允许执行，并为解压文件、执行副本及业务状态留足空间。
 
-当前 Linux fork 使用 Ubuntu 24.04 runner 与 Bazel `release_linux` 的 LLVM 22 toolchain 构建，二进制符号基线要求 glibc 2.38+；ocd 同时受实际编译主机的 libc 基线约束。
+Linux 发行基线是 glibc 2.34（RHEL/Rocky/Alma 9、Ubuntu 22.04、Debian 12），定义在 `scripts/glibc-baseline.ts`。
+`package-release.ts` 读取 ocd 与内嵌 workerd 的 `.gnu.version_r`：任一二进制要求高于基线的 `GLIBC_` 版本、
+动态链接 `libstdc++.so` 或要求 `GLIBCXX_`/`CXXABI_` 时打包失败；`assemble-release.ts` 对每个 Linux artifact 复查，
+并在 `release.json` 中记录 `glibc`。`install.sh` 先校验 `release.json`，主机 glibc 低于该值或主机不报告 glibc（如 musl）时，
+在下载二进制前报错。
+Linux 目标用 `cargo zigbuild --target <triple>.2.34` 构建，后缀取自 `LINUX_GLIBC_BASELINE`。
+主机 toolchain 链接主机自己的 glibc 和 libstdc++：Ubuntu 24.04 runner 上构建的 ocd 要求 `GLIBC_2.39`，在基线主机上无法启动。
+zig 0.14.1 提供基线版本的 glibc 符号桩，cargo-zigbuild 0.24.1 把 C/C++ 依赖交给 zig 的 clang 编译。
+因此 Tesseract、esaxx 等 C++ 依赖静态链接 libc++（与 macOS 相同），不使用 libstdc++。
+两个工具只在构建时使用，版本与 sha256 固定在 `setup-open-compute` 和 dry-run 镜像中；ocd 运行时不查找它们。
+zig 目标后缀不替代 `checkGlibcBaseline`：打包后仍检查 ocd 和内嵌 workerd。
+删除条件：发行 runner 自身的 glibc 不高于基线，且 C++ 依赖不再要求动态 libstdc++。
+workerd fork 的 Linux 产物在同一基线的 builder 中构建，见 [workerd](../workerd/README.md)。
+`test/distro-smoke/run.py` 在 Rocky Linux 9 和 Ubuntu 22.04 容器中用 `install.sh` 安装一个 Linux ocd 并部署 Worker，
+并确认 Rocky Linux 8 在下载前被拒绝。
 容器示例与 CI 使用 Ubuntu 24.04，不使用 scratch/Alpine。macOS 与 CPU 要求继承
 [正式 pin upstream base 的要求](https://github.com/cloudflare/workerd/tree/d99bc6b777e35d72d71c2f1fe2fd1db53284528a#running-workerd)。
 服务配置见 examples/systemd、examples/launchd 和 examples/container；三者保持同一 binary/config/data-dir 合同，凭据不得嵌入镜像、service unit 或发行文件。

@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
 mod connections;
 mod devtools;
 mod downloads;
@@ -39,7 +41,7 @@ async fn cf(project: &Path, state: &Path, address: &str, account: &str, args: &[
     let package: Value =
         serde_json::from_slice(&fs::read(root.join("node_modules/cf/package.json")).unwrap())
             .unwrap();
-    assert_eq!(package["version"], "1.0.0-beta.12");
+    assert_eq!(package["version"], "1.0.0-rc.7");
     let output = tokio::time::timeout(
         Duration::from_secs(60),
         tokio::process::Command::new("node")
@@ -315,7 +317,7 @@ url = "{endpoint}"
         project.join("cloudflare.config.ts"),
     )
     .unwrap();
-    std::os::unix::fs::symlink(repo().join("node_modules"), project.join("node_modules")).unwrap();
+    common::link_dir(&repo().join("node_modules"), &project.join("node_modules"));
     let state = root.join("client-config");
     cf(
         &project,

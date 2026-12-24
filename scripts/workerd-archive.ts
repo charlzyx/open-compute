@@ -19,11 +19,21 @@ export function hostTarget(): string {
       ? "darwin"
       : process.platform === "linux"
         ? "linux"
-        : "";
+        : process.platform === "win32"
+          ? "windows"
+          : "";
   const arch =
     process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : "";
   if (!os || !arch) throw new Error("unsupported release host");
   return `${os}-${arch}`;
+}
+
+/** Resolve a native runtime binary file name for the selected target. */
+export function targetExecutableName(
+  name: string,
+  target = hostTarget(),
+): string {
+  return target.startsWith("windows-") ? `${name}.exe` : name;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -38,21 +48,13 @@ function string(value: unknown): string {
   return value;
 }
 
-async function formalLock(target = hostTarget()): Promise<{
+async function formalLock(): Promise<{
   bytes: Buffer;
   lock: Record<string, unknown>;
 }> {
-  const profile = process.env.OPEN_COMPUTE_BUILD_PROFILE;
-  if (
-    profile !== undefined &&
-    (profile !== "linux-x64-glibc228" || hostTarget() !== "linux-x64")
-  )
-    throw new Error("unsupported workerd build profile for this host");
-  const name =
-    profile && target === "linux-x64"
-      ? "workerd-glibc228.lock.json"
-      : "workerd.lock.json";
-  const bytes = await readFile(join(repository, "packages/runtime", name));
+  const bytes = await readFile(
+    join(repository, "packages/runtime/workerd.lock.json"),
+  );
   return {
     bytes,
     lock: record(JSON.parse(bytes.toString("utf8")) as unknown),
@@ -61,17 +63,22 @@ async function formalLock(target = hostTarget()): Promise<{
 
 export async function loadPin(target = hostTarget()) {
   if (
-    !["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"].includes(target)
+    ![
+      "darwin-arm64",
+      "darwin-x64",
+      "linux-arm64",
+      "linux-x64",
+      "windows-x64",
+    ].includes(target)
   ) {
     throw new Error("unsupported workerd target");
   }
-  const { bytes, lock } = await formalLock(target);
+  const { bytes, lock } = await formalLock();
   const entry = record(record(lock.targets)[target]);
   const source = record(lock.source);
   const sourceRepository = string(source.repository);
   const upstreamBase = string(source.upstreamBase);
   const buildInputs = record(source.buildInputs);
-  const compatibilityUrl = compatibilityArtifactUrl(buildInputs);
   for (const name of ["bazel", "target", "mode", "strip", "macosExecRustStrip"])
     string(buildInputs[name]);
   if (
@@ -107,12 +114,7 @@ export async function loadPin(target = hostTarget()) {
     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(release) ||
     archiveName !== expectedName ||
     archiveUrl !==
-      (compatibilityUrl ??
-        `${sourceRepository}/releases/download/${release}/${archiveName}`) ||
-    (compatibilityUrl !== undefined &&
-      (target !== "linux-x64" ||
-        !release.endsWith("-glibc228") ||
-        Object.keys(record(lock.targets)).length !== 1)) ||
+      `${sourceRepository}/releases/download/${release}/${archiveName}` ||
     !/^[a-f0-9]{64}$/.test(archiveSha256) ||
     !/^[a-f0-9]{64}$/.test(binarySha256)
   ) {
@@ -138,7 +140,6 @@ export async function loadPin(target = hostTarget()) {
     release,
     archiveName,
     archiveUrl,
-    compatibilityProfile: compatibilityUrl !== undefined,
     archiveSha256,
     binarySha256,
     expectedVersion,
@@ -147,25 +148,6 @@ export async function loadPin(target = hostTarget()) {
     catalogSha256,
     lockSha256: sha256(bytes),
   };
-}
-
-function compatibilityArtifactUrl(
-  inputs: Record<string, unknown>,
-): string | undefined {
-  if (inputs.compatibilityProfile === undefined) return undefined;
-  const run = string(inputs.compatibilityWorkflowRun);
-  const artifact = string(inputs.compatibilityArtifactId);
-  if (
-    inputs.compatibilityProfile !== "linux-x64-glibc228" ||
-    !/^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/actions\/runs\/[1-9][0-9]*$/.test(
-      run,
-    ) ||
-    !/^[1-9][0-9]*$/.test(artifact) ||
-    !/^[a-f0-9]{64}$/.test(string(inputs.compatibilityBuilderSha256)) ||
-    !/^[a-f0-9]{40}$/.test(string(inputs.compatibilityProducerCommit))
-  )
-    throw new Error("invalid compatibility workerd build provenance");
-  return `${run}/artifacts/${artifact}`;
 }
 
 export async function loadPyodidePin() {
@@ -209,7 +191,7 @@ export async function absoluteDestination(path: string): Promise<string> {
   if (
     !isAbsolute(path) ||
     /[\r\n]/.test(path) ||
-    path.split("/").includes("..") ||
+    path.split(/[\\/]/).includes("..") ||
     parse(path).root === path
   ) {
     throw new Error(
@@ -262,10 +244,7 @@ export function command(
   });
   process.stderr.write(result.stderr ?? "");
   if (result.error || result.status !== 0) {
-    process.stderr.write(result.stdout ?? "");
-    throw new Error(`${program} failed (exit ${result.status ?? "unknown"})`, {
-      cause: result.error,
-    });
+    throw new Error(`${program} failed`);
   }
   return result.stdout;
 }
@@ -305,10 +284,6 @@ export async function prepareWorkerd(
       throw new Error("archive exceeds the size bound");
     archive = await readFile(archivePath);
   } else if (download) {
-    if (pin.compatibilityProfile)
-      throw new Error(
-        "compatibility builds require an explicitly downloaded workflow artifact archive",
-      );
     // The only runtime download path is this explicitly requested build-time operation.
     archive = await downloadBounded(
       pin.archiveUrl,
@@ -325,7 +300,10 @@ export async function prepareWorkerd(
   if (sha256(binary) !== pin.binarySha256)
     throw new Error("binary SHA-256 does not match the formal pin");
   const outputArchive = join(directory, pin.archiveName);
-  const outputBinary = join(directory, "workerd");
+  const outputBinary = join(
+    directory,
+    targetExecutableName("workerd", pin.target),
+  );
   for (const [path, bytes, mode] of [
     [outputArchive, archive, 0o400],
     [outputBinary, binary, 0o500],
@@ -333,7 +311,7 @@ export async function prepareWorkerd(
     const file = await open(path, "wx", 0o600);
     try {
       await file.writeFile(bytes);
-      await file.chmod(mode);
+      if (process.platform !== "win32") await file.chmod(mode);
       await file.sync();
     } finally {
       await file.close();

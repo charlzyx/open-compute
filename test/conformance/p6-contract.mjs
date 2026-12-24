@@ -26,8 +26,12 @@ function sha256(value) {
 // check, and pre-commit hooks agree on the exact bytes.
 export function prettierJson(text) {
   const formatted = spawnSync(
-    join(ROOT, "node_modules/.bin/prettier"),
-    ["--stdin-filepath", "authority.json"],
+    process.execPath,
+    [
+      join(ROOT, "node_modules/prettier/bin/prettier.cjs"),
+      "--stdin-filepath",
+      "authority.json",
+    ],
     { input: text, cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
   );
   if (formatted.error) throw formatted.error;
@@ -49,8 +53,8 @@ export function officialCfSchema(root) {
     import { dirname, join } from 'node:path';
     import { pathToFileURL } from 'node:url';
     const schemaPath = join(dirname(realpathSync(process.argv[1])), '../@cloudflare/config/dist/index.mjs');
-    const { InputWorkerSchema } = await import(pathToFileURL(schemaPath));
-    console.log(JSON.stringify(InputWorkerSchema.toJSONSchema({ unrepresentable: 'any' })));
+    const { WorkerConfigSchema } = await import(pathToFileURL(schemaPath));
+    console.log(JSON.stringify(WorkerConfigSchema.toJSONSchema({ unrepresentable: 'any' })));
   `,
       join(root, "package.json"),
     ],

@@ -1,5 +1,7 @@
 //! Embedded dashboard and Cloudflare v4 boundary gate.
 
+mod common;
+
 use axum::body::to_bytes;
 use axum::http::{Request, StatusCode, header};
 use open_compute_core::config::InstanceAuthConfig;
@@ -9,7 +11,6 @@ use open_compute_service::health::HealthCoordinator;
 use open_compute_service::http::{HttpState, admin_router};
 use open_compute_service::metrics::MetricsRegistry;
 use open_compute_storage::PlatformStorage;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -183,7 +184,7 @@ async fn dashboard_serves_embedded_spa_assets_and_cloudflare_v4_api() {
     let meta_body = to_bytes(meta.into_body(), 64 * 1024).await.unwrap();
     let meta_json: serde_json::Value = serde_json::from_slice(&meta_body).unwrap();
     assert_eq!(meta_json["success"], true);
-    assert_eq!(meta_json["result"]["cf_version"], "1.0.0-beta.12");
+    assert_eq!(meta_json["result"]["cf_version"], "1.0.0-rc.7");
     assert_dashboard_surface_excludes_admin_token(&meta_body, "dashboard-gate-admin");
 
     let unauthorized = router
@@ -232,10 +233,7 @@ fn write_admin_secret(path: &Path) -> PathBuf {
 }
 
 fn write_admin_secret_with_value(path: &Path, value: &str) -> PathBuf {
-    std::fs::write(path, value).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o600);
-    std::fs::set_permissions(path, permissions).unwrap();
+    common::write_file_mode(path, value, 0o600);
     path.to_owned()
 }
 

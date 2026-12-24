@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildCapability,
   officialCfSchema,
@@ -23,11 +24,10 @@ const catalog = JSON.parse(
 test("P6 pinned OpenAPI subset and capability projection are internally reproducible", () => {
   assert.doesNotThrow(() =>
     validateCommitted({
-      cfRoot: new URL("../../node_modules/cf/", import.meta.url).pathname,
-      sdkRoot: new URL(
-        "../../packages/sdk/node_modules/cloudflare/",
-        import.meta.url,
-      ).pathname,
+      cfRoot: fileURLToPath(new URL("../../node_modules/cf/", import.meta.url)),
+      sdkRoot: fileURLToPath(
+        new URL("../../packages/sdk/node_modules/cloudflare/", import.meta.url),
+      ),
     }),
   );
   assert.equal(
@@ -162,7 +162,7 @@ test("settings surfaces, bulk asset upload, and old routes are classified exactl
     capability.managementApi.routes.filter(
       (item) => item.status === "supported",
     ).length,
-    200,
+    202,
   );
   assert.equal(
     capability.managementApi.routes.filter(
@@ -346,9 +346,18 @@ test("Container management inventory records the implemented cf subset and SDK b
   );
   assert.equal(routes.length, 13);
   assert.equal(new Set(routes.map((route) => route.id)).size, routes.length);
+  // Official OpenAPI defines 10 routes; the cf-only reads stay observed.
+  assert.equal(
+    routes.filter((route) => route.source === "cloudflare-openapi").length,
+    10,
+  );
   for (const route of routes) {
     assert.equal(route.status, "supported_with_deviation");
-    assert.equal(route.source, "cf-1.0.0-beta.12-containers");
+    assert.ok(
+      ["cloudflare-openapi", "cf-1.0.0-beta.12-containers"].includes(
+        route.source,
+      ),
+    );
     assert.deepEqual(route.deviations, ["OC-CONTAINERS-MGMT-001"]);
     assert.equal(
       route.requestMediaType,
@@ -398,7 +407,7 @@ test("route annotations cover product groups, validate docs/cf and derive SDK us
     JSON.parse(readFileSync(new URL(path, import.meta.url)));
   const source = read("../../openapi/p6-capability-source.json");
   const schema = officialCfSchema(
-    new URL("../../node_modules/cf/", import.meta.url).pathname,
+    fileURLToPath(new URL("../../node_modules/cf/", import.meta.url)),
   );
   const build = (input = source) =>
     buildCapability(

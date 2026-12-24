@@ -13,11 +13,19 @@ use std::time::Duration;
 use tower::ServiceExt as _;
 
 fn artifact_store(mock: &open_compute_artifacts::MockS3) -> ArtifactStore {
+    let (data_path, master_key) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{master_key}'
 
 [storage]
 backend = "s3"
@@ -346,6 +354,32 @@ async fn exercise_catalog_and_backups(app: &axum::Router, public_account: &str, 
         .unwrap();
     assert_eq!(listed.status(), StatusCode::OK);
     assert_eq!(json(listed).await["result"][0]["title"], "bulk-namespace");
+
+    for (body, status) in [
+        (
+            r#"{"title":"instant-namespace","mode":"instant"}"#,
+            StatusCode::OK,
+        ),
+        (
+            r#"{"title":"eventual-namespace","mode":"eventual"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&catalog_prefix)
+                    .header(header::AUTHORIZATION, "Bearer deployer-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), status, "{body}");
+    }
 
     let renamed = app
         .clone()

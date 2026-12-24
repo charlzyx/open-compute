@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0" />
   <img src="https://img.shields.io/badge/runtime-verified%20workerd%20fork-f38020" alt="verified workerd fork" />
   <img src="https://img.shields.io/badge/API%20inventory-2%2C256%20members-success" alt="2256 stable members and overloads" />
-  <img src="https://img.shields.io/badge/rust-1.98-orange" alt="Rust 1.98" />
+  <img src="https://img.shields.io/badge/rust-1.100.1-orange" alt="Rust 1.100.1" />
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" alt="macOS | Linux" />
 </p>
 
@@ -32,35 +32,6 @@
 </p>
 
 ---
-
-## Fork 说明
-
-[charlzyx/open-compute](https://github.com/charlzyx/open-compute) 为提供 glibc 2.28 的 Linux 主机构建 `ocd`。CentOS 8 主机提供 glibc 2.28。兼容的 RHEL 8 类主机提供 glibc 2.28。
-
-[elliothux/open-compute](https://github.com/elliothux/open-compute) 为高于 2.28 的 glibc 构建 `ocd`。本 fork 在 `centos8-compat` 分支保留 CentOS 8 打包和 `centos8-ocd` 工作流。本 fork 在 [GitHub Releases](https://github.com/charlzyx/open-compute/releases) 发布 glibc 2.28 的 `linux-x64` 二进制。
-
-从 [GitHub Releases](https://github.com/charlzyx/open-compute/releases) 下载 CentOS 8 二进制。主线项目见 [elliothux/open-compute](https://github.com/elliothux/open-compute)。
-
-### 上游同步
-
-`.github/workflows/sync-upstream-centos8.yml` 把 `elliothux/open-compute` 的 `main` 合并进 `centos8-compat`。
-
-工作流在每天 01:17、09:17、17:17（UTC）运行。手动运行时，打开 Actions 页，选择 **Sync upstream into centos8-compat**，再选择 **Run workflow**。把 `dry_run` 设为 true 时，运行器只做合并，不推送。
-
-GitHub 只从默认分支读取 `schedule` 和 `workflow_dispatch`。本 fork 的默认分支是 `main`（2026-10-22 核对）。`main` 和 `centos8-compat` 上都应保留该工作流文件。
-
-合并成功时，工作流向 `centos8-compat` 推送一个合并提交。推送不使用 `--force`。合并提交说明含有 `[skip ci]`，所以该 push 不启动构建。合并改动了打包输入时，工作流启动 **CentOS 8 ocd compatibility**。打包输入包括：
-
-- `crates/`、`packages/`、`apps/`、`scripts/`、`share/`、`third_party/`
-- `test/glibc-compat/` 和 `.github/actions/`
-- `Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml`、`package.json`、`bun.lock`
-- `docs/references/single-binary.md` 和 `.github/workflows/centos8-ocd.yml`
-
-合并只改动其他文件时，不启动该构建。
-
-**警告：** 出现冲突时，先在 `centos8-compat` 上解决冲突，再等待下一次同步。工作流不会选定上游或本 fork 的一侧。冲突时 `centos8-compat` 保持不变，ocd 构建不启动，工作流打开一个 issue，并且该 job 失败。
-
-推送使用 `GITHUB_TOKEN`。如果分支保护拒绝该 token，把 fine-grained personal access token 存为 Actions secret `UPSTREAM_SYNC_TOKEN`。该 token 只应拥有 `charlzyx/open-compute` 的 Contents 读写权限。该 token 不应拥有 `elliothux/open-compute` 的写权限。
 
 ## Workers 平台，跑在你自己的硬件上
 
@@ -97,18 +68,18 @@ open-compute 补上了这一层，并把它交付为一个文件。
 
 编写标准 module worker（`export default { fetch }`），使用你熟悉的 binding。**支持**表示文档列出的 public API 与 Cloudflare 一致。单机差异见[兼容性指南](https://open-compute.dev/zh/docs/platform/compatibility/)。运行中的 daemon 用 `ocd capabilities --json` 报告能力。遇到与 Cloudflare 不一致的行为，欢迎[提交 issue](https://github.com/elliothux/open-compute/issues/new)。
 
-| 支持                                          | 部分支持                                                                                                                                            | 尚未支持                      |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| Workers、Workers Standard limits              | Cloudflare v4 API：本地 `/client/v4` 可配合 cf 和官方 SDK 使用                                                                                      | 通用 Workers AI inference     |
-| KV、R2、D1                                    | Dashboard：基于同一套 `/client/v4` API 的 operator UI                                                                                               | Hyperdrive                    |
-| Durable Objects、Alarms                       | Workers Logs 与 Live Tail，单机                                                                                                                     | Analytics Engine              |
-| Queues、Cron、Workflows                       | Workers AI：仅 Markdown Conversion 与 AI Search                                                                                                     | Workers for Platforms         |
-| Static Assets、Service Bindings               | Browser Run：CDP、managed browser、Quick Actions、DevTools、Live View、Custom AI（[运维指南](docs/references/runbooks/install-and-first-start.md)） | Pipelines                     |
-| Cache、Images                                 | Containers：65 项 API，含目录恢复；需要独立运维的 Linux Broker；[正式 tag 资格待完成](docs/implemented/p23-cloudflare-containers.md)                | Rate Limiting                 |
-| Version Metadata、WebSocket Hibernation       |                                                                                                                                                     | mTLS certificates             |
-| Vectorize、Markdown Conversion、AI Search     |                                                                                                                                                     | Tail Workers、traces、Logpush |
-| Artifacts、Dynamic Workers                    |                                                                                                                                                     |                               |
-| cf `1.0.0-beta.12` 可部署和管理上述支持的产品 |                                                                                                                                                     |                               |
+| 支持                                       | 部分支持                                                                                                                                            | 尚未支持                      |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
+| Workers、Workers Standard limits           | Cloudflare v4 API：本地 `/client/v4` 可配合 cf 和官方 SDK 使用                                                                                      | 通用 Workers AI inference     |
+| KV、R2、D1                                 | Dashboard：基于同一套 `/client/v4` API 的 operator UI                                                                                               | Hyperdrive                    |
+| Durable Objects、Alarms                    | Workers Logs 与 Live Tail，单机                                                                                                                     | Analytics Engine              |
+| Queues、Cron、Workflows                    | Workers AI：仅 Markdown Conversion 与 AI Search                                                                                                     | Workers for Platforms         |
+| Static Assets、Service Bindings            | Browser Run：CDP、managed browser、Quick Actions、DevTools、Live View、Custom AI（[运维指南](docs/references/runbooks/install-and-first-start.md)） | Pipelines                     |
+| Cache、Images                              | Containers：65 项 API，含目录恢复；需要独立运维的 Linux Broker；[正式 tag 资格待完成](docs/implemented/p23-cloudflare-containers.md)                | Rate Limiting                 |
+| Version Metadata、WebSocket Hibernation    |                                                                                                                                                     | mTLS certificates             |
+| Vectorize、Markdown Conversion、AI Search  |                                                                                                                                                     | Tail Workers、traces、Logpush |
+| Artifacts、Dynamic Workers                 |                                                                                                                                                     |                               |
+| cf `1.0.0-rc.7` 可部署和管理上述支持的产品 |                                                                                                                                                     |                               |
 
 依赖“尚未支持”能力的上传或配置会被拒绝。
 
@@ -144,10 +115,10 @@ curl -fsSL https://open-compute.dev/install.sh | sudo sh
 sudo ocd setup --system --yes
 ```
 
-应用使用 `cloudflare.config.ts` 和官方 cf + Vite 插件 v2，由 Node.js 22.18+ 执行 cf，`ocd cf` 选择部署目标。内部 CI 固定 cf 1.0.0-beta.12；用户的非 1.0.x 版本仅警告：
+应用使用 `cloudflare.config.ts` 和官方 cf + Vite 插件 v2，由 Node.js 22.18+ 执行 cf，`ocd cf` 选择部署目标。内部 CI 固定 cf 1.0.0-rc.7；用户的非 1.0.x 版本仅警告：
 
 ```sh
-npm install --save-dev cf@1.0.0-beta.12 @cloudflare/vite-plugin@beta vite typescript
+npm install --save-dev cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
 npm run dev
 npm run build
 ocd cf deploy --prebuilt --mode production

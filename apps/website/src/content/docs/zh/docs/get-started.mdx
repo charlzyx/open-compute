@@ -3,7 +3,7 @@ title: "快速开始"
 description: "安装 open-compute、启动一个本机实例并部署 TypeScript Worker。"
 ---
 
-这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux 和 x86-64 Linux。
+这条路径安装当前正式版本，启动一个本机 instance，并部署最小 Worker。正式二进制支持 Apple silicon macOS、ARM64 Linux、x86-64 Linux 和 x86-64 Windows。Linux 二进制要求 glibc 2.34 或更高版本，例如 RHEL、Rocky Linux 或 AlmaLinux 9、Ubuntu 22.04 和 Debian 12；主机版本更低时，安装器在下载二进制前停止。
 
 ## 让 AI coding agent 完成安装
 
@@ -23,7 +23,13 @@ description: "安装 open-compute、启动一个本机实例并部署 TypeScript
 curl -fsSL https://open-compute.dev/install.sh | sh
 ```
 
-Installer 会选择当前平台对应的二进制文件并验证 release checksum。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。安装器不会创建配置、实例数据、密钥或 service。
+Windows x64（PowerShell）：
+
+```powershell
+irm https://open-compute.dev/install.ps1 | iex
+```
+
+macOS/Linux 安装器会选择当前平台对应的二进制文件并验证 release checksum。它把 `ocd` 安装到 `~/.local`，把私有 receipt 存入 `~/.open-compute/install-receipt.json`，临时下载存入 `~/.open-compute/tmp/`。需要时它会更新支持的 shell 配置以加入 `~/.local/bin`，无法自动更新时会打印一条精确的 `export PATH=...` 命令。Windows 安装器会校验 `release.json`、`SHA256SUMS` 和 PE32+ x64 二进制，将 `ocd.exe` 安装到 `%LOCALAPPDATA%\OpenCompute\bin`，并把 receipt 写入 `%LOCALAPPDATA%\OpenCompute\install-receipt.json`。安装器不会创建配置、实例数据、密钥或 service。
 
 ## 2. 初始化平台
 
@@ -58,7 +64,7 @@ sudo ocd setup --system --yes
 ```sh
 mkdir hello-worker && cd hello-worker
 bun init -y
-bun add -d cf@1.0.0-beta.12 @cloudflare/vite-plugin@2.0.0-beta.sha-52b0dc0e9 vite typescript
+bun add -d cf@1.0.0-rc.7 @cloudflare/vite-plugin@2.0.0-rc.8 vite typescript
 mkdir src
 ```
 
@@ -130,7 +136,16 @@ ocd cf deploy --prebuilt --mode production
 
 `cf dev` 使用官方本地模拟资源，部署连接所选 open-compute 实例。日志使用 Dashboard Live Tail；cf 目前没有等价的终端流式命令。
 
-旧 Wrangler 项目需显式执行 `cf migrate ./wrangler.jsonc --bundler vite`，完成 TODO 并配置 Vite。`ocd` 只诊断旧配置文件，不自动迁移。
+使用 **cf 1.0 正式版**迁移旧 Wrangler 项目时，先预览，再执行：
+
+```sh
+cf migrate --wrangler-config ./wrangler.jsonc --dry-run
+cf migrate --wrangler-config ./wrangler.jsonc
+```
+
+对于使用 Vite 的普通 Worker，迁移前先在项目依赖中声明 `@cloudflare/vite-plugin`，让 cf 识别 Vite。迁移后检查生成的配置并完成 TODO。正式版 CLI 要求 Node.js 22.23+、24.22+ 或 26.12+（限对应主版本）。详见 [Cloudflare 迁移指南](https://developers.cloudflare.com/cf/wrangler/migrate/)。
+
+如果使用上文固定的候选版，则使用 `cf migrate ./wrangler.jsonc --bundler vite`。`ocd` 只诊断旧配置文件，不会自动迁移。
 
 下一步：[开发](/zh/docs/develop/)、[运维](/zh/docs/operate/)和[产品](/zh/docs/products/)。
 

@@ -1,12 +1,19 @@
 //! Interactive setup through a PTY without acquiring the controlling terminal.
 
+#[cfg(unix)]
 use super::package_scope;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::Output;
+#[cfg(unix)]
+use std::process::Stdio;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 pub(super) async fn interactive_instance_setup(
     binary: &Path,
     config: &Path,
@@ -51,6 +58,9 @@ pub(super) async fn interactive_instance_setup(
             "OPEN_COMPUTE_TEST_OCD_ROOT",
             binary.parent().unwrap().join("test-ocd"),
         );
+    }
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        process.env("LLVM_PROFILE_FILE", profile);
     }
     let child = process.spawn().unwrap();
     let mut master = fs::File::from(master);

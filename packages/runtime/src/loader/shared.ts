@@ -9,134 +9,33 @@ import { resolvePythonSnapshot } from "./python-snapshot.js";
 import { assertSnapshot } from "./snapshot.js";
 
 const SOURCE_PATH = "/internal/runtime/v1/versions/resolve";
+/** Generation-authenticated private runtime-source header. */
+
 let startupGeneration: string | undefined;
 const assembling = new Map<string, Promise<WorkerLoaderWorkerCode>>();
-/** Native namespaces retain at most 64 named isolates each; sharding is opt-in. */
-const MAX_TENANT_WAITERS = 256;
-const tenantAdmittedByShard = new Array<number>(32).fill(0);
-let tenantAdmitted = 0;
-const tenantWaiting: { shard: number }[] = [];
+/**
+ * Bound on verified runtime snapshots kept in this loader isolate.
+ * A route-generation bump (deploy, rollback, observability settings) misses.
+ * The byte budget is the memory cap; one live snapshot may exceed it so the
+ * hottest Worker still skips the runtime-source round trip.
+ */
+const WARM_RUNTIME_SNAPSHOTS = 1024;
+export const WARM_RUNTIME_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const warmRuntimeSnapshots = new Map<string, RuntimeSnapshot>();
+const warmRuntimeSnapshotSizes = new Map<string, number>();
+let warmRuntimeSnapshotTotal = 0;
 
-function admissionPolicy(env: LoaderEnv) {
-  const limit = Number(env.TENANT_ISOLATE_ADMISSION);
-  const namespaces = Number(env.TENANT_NAMESPACE_COUNT);
-  const perNamespace = namespaces === 1 ? 64 : 48;
-  if (
-    !Number.isInteger(namespaces) ||
-    namespaces < 1 ||
-    namespaces > 32 ||
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > namespaces * perNamespace
-  )
-    throw bindingError("RUNTIME_UNAVAILABLE");
-  return { limit, namespaces, perNamespace };
+/** Cache key for one immutable runtime snapshot, or null when the call must not be cached. */
+function warmSnapshotKey(
+  envelope: RuntimeEnvelope,
+  scope: RuntimeSourceScope,
+): string | null {
+  if (scope !== "runtime" || envelope.routeGeneration === undefined)
+    return null;
+  return `${envelope.loaderKey}\0${envelope.expected}\0${envelope.routeGeneration}`;
 }
 
-function tenantShard(loaderKey: string, namespaces: number): number {
-  let hash = 2166136261;
-  for (let index = 0; index < loaderKey.length; index += 1)
-    hash = Math.imul(hash ^ loaderKey.charCodeAt(index), 16777619) >>> 0;
-  return hash % namespaces;
-}
-
-/** Return a request-scoped grant for the immutable deployment's stable shard. */
-export function tenantLoader(env: LoaderEnv, loaderKey: string): WorkerLoader {
-  const policy = admissionPolicy(env);
-  return env.WORKER_LOADER_FACTORY.getPrivate(
-    `tenant/${tenantShard(loaderKey, policy.namespaces)}`,
-  );
-}
-
-function nextEligibleTenant(perNamespace: number) {
-  return tenantWaiting.find(
-    (ticket) => tenantAdmittedByShard[ticket.shard]! < perNamespace,
-  );
-}
-
-async function acquireTenantAdmission(
-  env: LoaderEnv,
-  loaderKey: string,
-): Promise<number> {
-  const policy = admissionPolicy(env);
-  const shard = tenantShard(loaderKey, policy.namespaces);
-  if (
-    tenantAdmitted < policy.limit &&
-    tenantAdmittedByShard[shard]! < policy.perNamespace &&
-    !nextEligibleTenant(policy.perNamespace)
-  ) {
-    tenantAdmitted += 1;
-    tenantAdmittedByShard[shard]! += 1;
-    return shard;
-  }
-  if (tenantWaiting.length >= MAX_TENANT_WAITERS)
-    throw bindingError("SERVICE_LIMIT_EXCEEDED");
-  const ticket = { shard };
-  tenantWaiting.push(ticket);
-  try {
-    while (
-      tenantAdmitted >= policy.limit ||
-      nextEligibleTenant(policy.perNamespace) !== ticket
-    ) {
-      // Each waiter owns pending I/O. Skip saturated shards without bypassing their FIFO.
-      await new Promise((resolve) => setTimeout(resolve, 1));
-    }
-    tenantWaiting.splice(tenantWaiting.indexOf(ticket), 1);
-    tenantAdmitted += 1;
-    tenantAdmittedByShard[shard]! += 1;
-    return shard;
-  } finally {
-    const index = tenantWaiting.indexOf(ticket);
-    if (index !== -1) tenantWaiting.splice(index, 1);
-  }
-}
-
-function releaseTenantAdmission(shard: number): void {
-  tenantAdmitted -= 1;
-  tenantAdmittedByShard[shard]! -= 1;
-}
-
-function cacheCapacityExceeded(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    /WorkerLoader cache capacity exceeded/i.test(error.message)
-  );
-}
-
-/** Load one named tenant isolate, queueing at the host-configured in-flight limit. */
-export async function loadTenantStub(
-  env: LoaderEnv,
-  loaderKey: string,
-  name: string,
-  code: () => Promise<WorkerLoaderWorkerCode>,
-): Promise<{ stub: WorkerStub; release: () => void }> {
-  const shard = await acquireTenantAdmission(env, loaderKey);
-  try {
-    let stub: WorkerStub | undefined;
-    for (let attempt = 0; attempt < 32; attempt += 1) {
-      try {
-        stub = tenantLoader(env, loaderKey).get(name, code);
-        break;
-      } catch (error) {
-        if (!cacheCapacityExceeded(error) || attempt === 31) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      }
-    }
-    if (stub === undefined) throw bindingError("RUNTIME_UNAVAILABLE");
-    let released = false;
-    return {
-      stub,
-      release() {
-        if (released) return;
-        released = true;
-        releaseTenantAdmission(shard);
-      },
-    };
-  } catch (error) {
-    releaseTenantAdmission(shard);
-    throw error;
-  }
-}
+/** Generation-authenticated private binding header. */
 
 /** Generate the canonical UUIDv7 required by trusted private request authority. */
 export function systemRequestId(): string {
@@ -307,8 +206,21 @@ export async function resolveSnapshot(
   envelope: RuntimeEnvelope,
   scope: RuntimeSourceScope,
 ): Promise<RuntimeSnapshot> {
-  // Revalidate even a warm WorkerLoader key: persisted descriptors can change
-  // without a generation bump, and an old generation is not current authority.
+  // Ingress already read route generation from SQLite. Runtime-visible
+  // mutations bump that generation, so a hit is the same bytes the source
+  // would re-hash. Validation and probe stay uncached.
+  const cacheKey = warmSnapshotKey(envelope, scope);
+  if (cacheKey) {
+    const cached = warmRuntimeSnapshots.get(cacheKey);
+    if (cached) {
+      const size = warmRuntimeSnapshotSizes.get(cacheKey) ?? 0;
+      warmRuntimeSnapshots.delete(cacheKey);
+      warmRuntimeSnapshotSizes.delete(cacheKey);
+      warmRuntimeSnapshots.set(cacheKey, cached);
+      warmRuntimeSnapshotSizes.set(cacheKey, size);
+      return cached;
+    }
+  }
   const response = await env.RUNTIME_SOURCE.fetch(
     `http://runtime-source${SOURCE_PATH}`,
     {
@@ -339,7 +251,44 @@ export async function resolveSnapshot(
   ) {
     throw bindingError("VERSION_INVARIANT_VIOLATION");
   }
+  if (cacheKey) rememberWarmSnapshot(cacheKey, snapshot);
   return snapshot;
+}
+
+function snapshotBytes(snapshot: RuntimeSnapshot): number {
+  let bytes = 256;
+  for (const module of snapshot.modules ?? []) {
+    bytes += module.name.length + module.bytesBase64.length;
+  }
+  for (const binding of snapshot.moduleBindings ?? []) {
+    bytes += binding.name.length + binding.bytesBase64.length;
+  }
+  return bytes;
+}
+
+function dropWarmSnapshot(key: string): void {
+  const size = warmRuntimeSnapshotSizes.get(key);
+  if (size === undefined) return;
+  warmRuntimeSnapshotTotal -= size;
+  warmRuntimeSnapshots.delete(key);
+  warmRuntimeSnapshotSizes.delete(key);
+}
+
+function rememberWarmSnapshot(key: string, snapshot: RuntimeSnapshot): void {
+  dropWarmSnapshot(key);
+  const size = snapshotBytes(snapshot);
+  warmRuntimeSnapshots.set(key, snapshot);
+  warmRuntimeSnapshotSizes.set(key, size);
+  warmRuntimeSnapshotTotal += size;
+  while (
+    warmRuntimeSnapshots.size > 1 &&
+    (warmRuntimeSnapshots.size > WARM_RUNTIME_SNAPSHOTS ||
+      warmRuntimeSnapshotTotal > WARM_RUNTIME_SNAPSHOT_BYTES)
+  ) {
+    const oldest = warmRuntimeSnapshots.keys().next().value;
+    if (oldest === undefined || oldest === key) break;
+    dropWarmSnapshot(oldest);
+  }
 }
 
 /** Deduplicate one immutable WorkerLoader assembly while it is in flight. */

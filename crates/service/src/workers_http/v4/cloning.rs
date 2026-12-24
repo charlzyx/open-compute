@@ -211,7 +211,8 @@ pub(super) async fn clone_version(
         .collect();
     let crons = crons.unwrap_or(
         CronRepository::new(api.storage.db())
-            .version_declarations(&snapshot.version)?
+            .version_config(source_version)?
+            .declarations
             .into_iter()
             .map(|declaration| declaration.expression)
             .collect(),
