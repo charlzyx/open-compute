@@ -1,0 +1,19 @@
+test/glibc-compat/build-workerd.sh
+  s_a98474ec85615c::t_194a5ff14a9858 29-33,44-48,51-52,60-61,75-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "bd7d8a6a5fd09ba14a438ef6f246860b760e4b47",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
