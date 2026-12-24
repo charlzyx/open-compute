@@ -26,10 +26,11 @@ printf '%s\n' "$revision" > "$evidence/source-revision.txt"
 cd third_party/workerd
 mkdir -p .local
 cat > .local/bazelrc <<'CONFIG'
-common:linux --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
-common:linux --repo_env=CC=/opt/llvm/bin/clang
-common:linux --repo_env=AR=/opt/llvm/bin/llvm-ar
-build:linux --extra_toolchains=@local_config_cc//:all
+build:linux --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
+build:linux --repo_env=CC=/opt/llvm/bin/clang
+build:linux --repo_env=AR=/opt/llvm/bin/llvm-ar
+build:linux --repo_env=BAZEL_CXXOPTS=-stdlib=libc++
+build:linux --extra_toolchains=@local_config_cc//:cc-toolchain-k8
 build:linux --copt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
 build:linux --host_copt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
 build:linux --linkopt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
@@ -40,10 +41,15 @@ build:linux --cxxopt=-isystem/opt/llvm/include/c++/v1
 build:linux --host_cxxopt=-isystem/opt/llvm/include/c++/v1
 build:linux --linkopt=-stdlib=libc++
 build:linux --host_linkopt=-stdlib=libc++
-build:linux --linkopt=-unwindlib=libunwind
-build:linux --host_linkopt=-unwindlib=libunwind
+build:linux --linkopt=-l:libc++.a
+build:linux --linkopt=-lm
+build:linux --linkopt=-static-libgcc
+build:linux --host_linkopt=-lc++
+build:linux --host_linkopt=-lm
 build:linux --linkopt=-L/opt/llvm/lib
 build:linux --host_linkopt=-L/opt/llvm/lib
+build:linux --linkopt=-fuse-ld=lld
+build:linux --host_linkopt=-fuse-ld=lld
 build:linux --linkopt=--ld-path=/opt/llvm/bin/ld.lld
 build:linux --host_linkopt=--ld-path=/opt/llvm/bin/ld.lld
 CONFIG
@@ -51,6 +57,8 @@ cp .local/bazelrc "$evidence/compat.bazelrc"
 
 bazel_flags=(
   --config=release_linux_x64
+  --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
+  --extra_toolchains=@local_config_cc//:cc-toolchain-k8
   --strip=always
   --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
   --//src/workerd/server:use_tcmalloc=false
@@ -64,6 +72,10 @@ python - "$evidence/configured-dependencies.txt" <<'PYQUERY'
 from pathlib import Path
 import sys
 labels = [line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+if any('sysroot_linux_x86_64' in label for label in labels):
+    raise SystemExit('Build fell back to upstream glibc 2.31 sysroot instead of local_config_cc')
+if not any('local_config_cc' in label for label in labels):
+    raise SystemExit('Build must select @local_config_cc inside manylinux_2_28')
 if any(label.partition('//')[2] == 'tcmalloc:tcmalloc' for label in labels):
     raise SystemExit('System malloc build must not depend on tcmalloc')
 required = {'//src/workerd/util:setup-async-io', '//src/rust/cxx/kj-rs-io:kj-rs-io'}
