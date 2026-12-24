@@ -91,6 +91,7 @@ pub fn try_lock_shared(file: File) -> io::Result<Option<FileLock>> {
 fn try_lock_unix(file: File, op: rustix::fs::FlockOperation) -> io::Result<Option<FileLock>> {
     match rustix::fs::flock(&file, op) {
         Ok(()) => Ok(Some(FileLock { inner: file })),
+        #[allow(unreachable_patterns)]
         Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::AGAIN) => Ok(None),
         Err(err) => Err(err.into()),
     }

@@ -477,7 +477,9 @@ mod platform {
 mod platform {
     use super::{ChildCompletion, ChildStdio, ChildTree, SpawnSpec};
     use rustix::process::{Pid, Signal, kill_process_group};
+    use std::fs::File;
     use std::io;
+    use std::os::fd::OwnedFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::thread;
@@ -524,9 +526,18 @@ mod platform {
         })?)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "child pid is zero"))?;
 
-        let stdin = child.stdin.take().map(std::fs::File::from);
-        let stdout = child.stdout.take().map(std::fs::File::from);
-        let stderr = child.stderr.take().map(std::fs::File::from);
+        let stdin = child
+            .stdin
+            .take()
+            .map(|pipe| File::from(OwnedFd::from(pipe)));
+        let stdout = child
+            .stdout
+            .take()
+            .map(|pipe| File::from(OwnedFd::from(pipe)));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| File::from(OwnedFd::from(pipe)));
 
         Ok(ChildTree {
             inner: PlatformChild { child, pgid },
