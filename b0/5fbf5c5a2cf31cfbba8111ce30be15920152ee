@@ -1,0 +1,21 @@
+.github/workflows/centos8-workerd.yml
+  s_a98474ec85615c::t_3840f02a00b654 32-55,57-58
+crates/runtime/src/tests/packaged_lock_matches_formal_release_pin.rs
+  s_a98474ec85615c::t_7d845066509579 19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "b05fbf5c5a2cf31cfbba8111ce30be15920152ee",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
