@@ -1,0 +1,23 @@
+crates/host/src/fs_info.rs
+  s_a98474ec85615c::t_8273a00632afc7 123
+crates/host/src/process.rs
+  s_a98474ec85615c::t_e0d69ad0cc6c47 480,482,529-540
+crates/host/src/lock.rs
+  s_a98474ec85615c::t_dd6793a17114df 94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "77751a3da3cfba7b9b1b4cfee77db42f850cd16b",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
