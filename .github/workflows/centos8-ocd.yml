@@ -59,8 +59,15 @@ jobs:
           print("ready=true")
           PY
 
-  package:
+  fixture-images:
     needs: check-pin
+    if: ${{ needs.check-pin.outputs.ready == 'true' }}
+    uses: ./.github/workflows/container-images.yml
+    with:
+      arm64: false
+
+  package:
+    needs: [check-pin, fixture-images]
     if: ${{ needs.check-pin.outputs.ready == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -77,6 +84,7 @@ jobs:
           rust-cache-key: package-glibc228
           rust-cache-target: target-release-glibc228
           zig: "true"
+      - uses: ./.github/actions/prepare-container-fixture-images
       - name: Install pyelftools for ELF ABI verification
         run: python3 -m pip install --quiet pyelftools==0.33
       - name: Verify embedded workerd and caddy ELF ABI <= glibc 2.28
