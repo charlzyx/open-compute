@@ -38,7 +38,8 @@ def exercise(image: str, digest: str, staging: Path):
             'exec', name, 'sh', '-c',
             'set -eu; id smoke >/dev/null 2>&1 || useradd --create-home smoke; '
             'install -d -m 0755 -o smoke -g smoke /home/smoke/.local/bin; '
-            'install -m 0755 -o smoke -g smoke /bundle/ocd /home/smoke/.local/bin/ocd',
+            'install -m 0755 -o smoke -g smoke /bundle/ocd /home/smoke/.local/bin/ocd; '
+            'install -m 0755 -o smoke -g smoke /bundle/worker.sh /home/smoke/worker.sh',
         )
         version = docker(
             'exec', '--user', 'smoke', name,
@@ -46,7 +47,7 @@ def exercise(image: str, digest: str, staging: Path):
         ).stdout.strip()
         worker = docker(
             'exec', '--user', 'smoke', '--workdir', '/home/smoke', name,
-            'sh', '/bundle/worker.sh', check=False,
+            'sh', '/home/smoke/worker.sh', check=False,
         )
         if worker.returncode != 0 or worker.stdout.strip() != 'distro-smoke-ok':
             raise SystemExit(f'{image} Worker smoke failed:\n{worker.stdout}{worker.stderr}')
@@ -70,9 +71,11 @@ def main():
     (ROOT / '.temp').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='glibc228-ocd-smoke-', dir=ROOT / '.temp') as tmp:
         staging = Path(tmp)
+        staging.chmod(0o755)
         shutil.copyfile(args.binary.resolve(), staging / 'ocd')
         (staging / 'ocd').chmod(0o755)
         shutil.copyfile(ROOT / 'test/distro-smoke/worker.sh', staging / 'worker.sh')
+        (staging / 'worker.sh').chmod(0o644)
         results = [exercise(image, digest, staging) for image, digest in IMAGES.items()]
     report = {'schemaVersion': 1, 'glibc': '2.28', 'results': results, 'passed': True}
     text = json.dumps(report, indent=2) + '\n'
