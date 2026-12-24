@@ -1,0 +1,49 @@
+test/glibc-compat/Dockerfile
+  s_a98474ec85615c::t_eeb4db4f87f8e7 1-34
+.github/workflows/centos8-workerd.yml
+  s_a98474ec85615c::t_651c47e0b4314d 1-136
+test/glibc-compat/check-allocator.py
+  s_a98474ec85615c::t_b615aecbf02076 1-18
+scripts/package-release.ts
+  s_a98474ec85615c::t_0fee3487e34039 61-62,70-74,83,112-118
+crates/runtime/src/lock_tests.rs
+  s_a98474ec85615c::t_9f8686c97fcb49 72,78-101
+.github/workflows/centos8-ocd.yml
+  s_a98474ec85615c::t_a18572247821b7 1-135
+scripts/workerd-archive.ts
+  s_a98474ec85615c::t_295f8f3e91fe4b 51,55-65,84,90,121,127-131,167-181
+test/glibc-compat/README.md
+  s_a98474ec85615c::t_087b29378ef7d9 1-16
+test/glibc-compat/build-workerd.sh
+  s_a98474ec85615c::t_61550da6ca4c07 1-172
+test/glibc-compat/worker.capnp
+  s_a98474ec85615c::t_9373b2ee9f0bdd 1-11
+crates/runtime/src/tests/packaged_lock_matches_formal_release_pin.rs
+  s_a98474ec85615c::t_c14b860e55a9ea 5-11,16-19,24,26-29
+test/glibc-compat/ocd-smoke.py
+  s_a98474ec85615c::t_bb8522988b5e7f 1-86
+test/glibc-compat/check-elf.py
+  s_a98474ec85615c::t_e25b1a953fa114 1-65
+test/glibc-compat/centos-smoke.py
+  s_a98474ec85615c::t_9cc349db7c8515 1-88
+crates/runtime/build.rs
+  s_a98474ec85615c::t_faae406de807bc 21,24-31
+crates/runtime/src/lock.rs
+  s_a98474ec85615c::t_545ea0a2ad8e05 248-257,260,308,349-351,353,393-410,412-433
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "89856bab077190daddd102320ea9cb32be1b8901",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
