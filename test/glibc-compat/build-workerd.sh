@@ -30,7 +30,7 @@ build:linux --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
 build:linux --repo_env=CC=/opt/llvm/bin/clang
 build:linux --repo_env=AR=/opt/llvm/bin/llvm-ar
 build:linux --repo_env=BAZEL_CXXOPTS=-stdlib=libc++
-build:linux --extra_toolchains=@local_config_cc//:cc-toolchain-k8
+build:linux --extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc_toolchains//:cc-toolchain-k8
 build:linux --copt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
 build:linux --host_copt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
 build:linux --linkopt=--gcc-toolchain=/opt/rh/gcc-toolset-14/root/usr
@@ -58,7 +58,7 @@ cp .local/bazelrc "$evidence/compat.bazelrc"
 bazel_flags=(
   --config=release_linux_x64
   --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=0
-  --extra_toolchains=@local_config_cc//:cc-toolchain-k8
+  --extra_toolchains=@@rules_cc++cc_configure_extension+local_config_cc_toolchains//:cc-toolchain-k8
   --strip=always
   --@rules_rust//:extra_exec_rustc_flags=-Cstrip=none
   --//src/workerd/server:use_tcmalloc=false
