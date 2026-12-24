@@ -5,12 +5,12 @@ use open_compute_core::PlatformError;
 use open_compute_storage::{fs, lock::InspectLock};
 use std::{
     collections::BTreeSet,
+    fs::{File, OpenOptions},
     io::Read as _,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
-#[cfg(unix)]
-use std::{fs::File, fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
 pub(super) struct Journal {
     directory: PathBuf,
@@ -20,20 +20,14 @@ pub(super) struct Journal {
 
 impl Journal {
     pub(super) fn open(directory: &Path, maximum: u32) -> Result<Self, PlatformError> {
-        #[cfg(unix)]
         super::socket::validate_directory(directory, rustix::process::getuid().as_raw())?;
-        #[cfg(windows)]
-        super::socket::validate_directory(directory)?;
         let lock_path = directory.join("broker.lock");
-        #[cfg(unix)]
-        let lock_create = OpenOptions::new()
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&lock_path);
-        #[cfg(windows)]
-        let lock_create = open_compute_host::open_regular_nofollow(&lock_path, true, true, true);
-        match lock_create {
+            .open(&lock_path)
+        {
             Ok(file) => {
                 file.sync_all().map_err(|_| invalid())?;
                 sync(directory)?;
@@ -56,23 +50,16 @@ impl Journal {
                 .filter(|key| opaque(key))
                 .ok_or_else(invalid)?;
             fs::validate_owned_file(&entry.path())?;
-            #[cfg(unix)]
-            let file = {
-                let fd = rustix::fs::open(
-                    entry.path(),
-                    rustix::fs::OFlags::RDONLY
-                        | rustix::fs::OFlags::NOFOLLOW
-                        | rustix::fs::OFlags::CLOEXEC,
-                    rustix::fs::Mode::empty(),
-                )
-                .map_err(|_| invalid())?;
-                File::from(fd)
-            };
-            #[cfg(windows)]
-            let file = open_compute_host::open_regular_nofollow(&entry.path(), false, false, false)
-                .map_err(|_| invalid())?;
-            let metadata = file.metadata().map_err(|_| invalid())?;
-            if open_compute_host::is_reparse_point(&metadata) || !metadata.is_file() {
+            let fd = rustix::fs::open(
+                entry.path(),
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|_| invalid())?;
+            let file = File::from(fd);
+            if !file.metadata().map_err(|_| invalid())?.is_file() {
                 return Err(invalid());
             }
             let mut content = Vec::with_capacity(4);
@@ -127,14 +114,7 @@ impl Journal {
 }
 
 fn sync(directory: &Path) -> Result<(), PlatformError> {
-    #[cfg(unix)]
-    {
-        File::open(directory)
-            .and_then(|file| file.sync_all())
-            .map_err(|_| invalid())
-    }
-    #[cfg(windows)]
-    {
-        open_compute_host::sync_dir(directory).map_err(|_| invalid())
-    }
+    File::open(directory)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| invalid())
 }

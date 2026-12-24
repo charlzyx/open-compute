@@ -16,7 +16,7 @@ async fn resolve_release_rejects_bad_inputs() {
         &http,
         "https://fixture.test/download",
         Some("0.1.0"),
-        "freebsd-x64",
+        "windows-x64",
     )
     .await
     .unwrap_err();
@@ -108,7 +108,7 @@ async fn upgrade_preserves_install_when_active_instance_fails_staged_preflight()
         "",
         "0.1.1",
         host_target(),
-        &fake_binary_fail_preflight("0.1.1"),
+        b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'ocd 0.1.1'; else exit 1; fi\n",
     );
 
     let mut out = Vec::new();
@@ -128,8 +128,6 @@ async fn upgrade_preserves_install_when_active_instance_fails_staged_preflight()
     assert_eq!(manager.started(), vec![options.scope]);
 }
 
-// Windows NTFS does not allow a running executable to unlink its own image.
-#[cfg(unix)]
 #[tokio::test]
 async fn upgrade_cleans_backups_when_staged_binary_disappears() {
     let temp = TempDir::new().unwrap();

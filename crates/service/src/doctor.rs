@@ -5,7 +5,7 @@ use crate::config_load::LoadedConfig;
 use crate::instance_registry::ServiceScope;
 use crate::metrics::MetricsRegistry;
 use crate::object_storage::connect_object_backend;
-use crate::{ai_tokenizer::AiTokenizerRegistry, auth::resolve_admin_auth_for_scope};
+use crate::{ai_tokenizer::AiTokenizerRegistry, auth::resolve_admin_auth};
 #[path = "doctor_runtime.rs"]
 mod runtime;
 #[path = "doctor_workflow.rs"]
@@ -124,15 +124,12 @@ mod report;
 
 pub use report::doctor_report;
 
-fn inspect_ai_provider_config(
-    config: &AiConfig,
-    scope: ServiceScope,
-) -> Result<String, PlatformError> {
+fn inspect_ai_provider_config(config: &AiConfig) -> Result<String, PlatformError> {
     config.validate()?;
     for backend in config.backends.values() {
         match &backend.auth {
             AiAuthConfig::Bearer { secret } | AiAuthConfig::Header { secret, .. } => {
-                let _ = resolve_admin_auth_for_scope(secret, scope)?;
+                let _ = resolve_admin_auth(secret)?;
             }
             AiAuthConfig::None => {}
         }

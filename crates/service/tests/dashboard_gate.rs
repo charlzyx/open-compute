@@ -1,7 +1,5 @@
 //! Embedded dashboard and Cloudflare v4 boundary gate.
 
-mod common;
-
 use axum::body::to_bytes;
 use axum::http::{Request, StatusCode, header};
 use open_compute_core::config::InstanceAuthConfig;
@@ -11,6 +9,7 @@ use open_compute_service::health::HealthCoordinator;
 use open_compute_service::http::{HttpState, admin_router};
 use open_compute_service::metrics::MetricsRegistry;
 use open_compute_storage::PlatformStorage;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -233,7 +232,10 @@ fn write_admin_secret(path: &Path) -> PathBuf {
 }
 
 fn write_admin_secret_with_value(path: &Path, value: &str) -> PathBuf {
-    common::write_file_mode(path, value, 0o600);
+    std::fs::write(path, value).unwrap();
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o600);
+    std::fs::set_permissions(path, permissions).unwrap();
     path.to_owned()
 }
 

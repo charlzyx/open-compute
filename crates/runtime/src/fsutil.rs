@@ -1,25 +1,16 @@
 //! Host-path I/O, bounded asset reads, and atomic publication.
 
 use open_compute_core::{ErrorCode, PlatformError};
-#[cfg(unix)]
 use rustix::fd::{AsFd, OwnedFd};
-#[cfg(unix)]
 use rustix::fs::{
     AtFlags, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, mkdirat, open, openat, renameat,
     renameat_with, statat, unlinkat,
 };
-#[cfg(unix)]
 use std::fs::{self, File};
-#[cfg(unix)]
 use std::io::{Read, Write};
-#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Component;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 pub(crate) const FILE_MODE: u32 = 0o600;
 pub(crate) const MAX_LOCK_BYTES: u64 = 1024 * 1024;
@@ -43,7 +34,6 @@ pub(crate) fn require_absolute(path: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
-#[cfg(unix)]
 pub(crate) fn open_dir(path: &Path) -> Result<OwnedFd, PlatformError> {
     require_absolute(path)?;
     open(
@@ -55,12 +45,10 @@ pub(crate) fn open_dir(path: &Path) -> Result<OwnedFd, PlatformError> {
 }
 
 /// Open an existing absolute host directory.
-#[cfg(unix)]
 pub fn open_host_directory(path: &Path) -> Result<OwnedFd, PlatformError> {
     open_dir(path)
 }
 
-#[cfg(unix)]
 fn open_parent_dir(path: &Path) -> Result<(OwnedFd, std::ffi::OsString), PlatformError> {
     let parent = path
         .parent()
@@ -73,7 +61,6 @@ fn open_parent_dir(path: &Path) -> Result<(OwnedFd, std::ffi::OsString), Platfor
 }
 
 /// Open the selected host path; exclusive creation uses mode 0600.
-#[cfg(unix)]
 pub(crate) fn open_file(path: &Path, write: bool, create: bool) -> Result<File, PlatformError> {
     let (parent, name) = open_parent_dir(path)?;
     let mut flags = OFlags::CLOEXEC;
@@ -95,7 +82,6 @@ pub(crate) fn open_file(path: &Path, write: bool, create: bool) -> Result<File, 
 ///
 /// Only a missing final component is reported as `None`; unsafe or inaccessible
 /// paths remain errors so callers cannot confuse a failed read with absence.
-#[cfg(unix)]
 pub(crate) fn open_optional_file(path: &Path) -> Result<Option<File>, PlatformError> {
     let (parent, name) = open_parent_dir(path)?;
     match openat(
@@ -110,7 +96,6 @@ pub(crate) fn open_optional_file(path: &Path) -> Result<Option<File>, PlatformEr
     }
 }
 
-#[cfg(unix)]
 fn fstatat_nofollow(
     parent: &OwnedFd,
     name: &std::ffi::OsStr,
@@ -119,7 +104,6 @@ fn fstatat_nofollow(
         .map_err(|_| path_invalid("path is not accessible"))
 }
 
-#[cfg(unix)]
 pub(crate) fn require_regular_file(path: &Path) -> Result<fs::Metadata, PlatformError> {
     let file = open_file(path, false, false)?;
     let meta = file
@@ -158,13 +142,11 @@ pub(crate) fn parse_sha256_hex(value: &str) -> Result<[u8; 32], PlatformError> {
     Ok(out)
 }
 
-#[cfg(unix)]
 fn fchmod_file(file: &File, mode: u32) -> Result<(), PlatformError> {
     let rustix_mode = Mode::from_bits_truncate(mode as _);
     fchmod(file, rustix_mode).map_err(|_| path_invalid("failed to set permissions"))
 }
 
-#[cfg(unix)]
 pub(crate) fn chmod(path: &Path, mode: u32) -> Result<(), PlatformError> {
     if let Ok(file) = open_file(path, true, false) {
         return fchmod_file(&file, mode);
@@ -174,7 +156,6 @@ pub(crate) fn chmod(path: &Path, mode: u32) -> Result<(), PlatformError> {
         .map_err(|_| path_invalid("failed to set permissions"))
 }
 
-#[cfg(unix)]
 pub(crate) fn create_dir_secure(path: &Path) -> Result<(), PlatformError> {
     require_absolute(path)?;
     use std::os::unix::fs::DirBuilderExt;
@@ -186,14 +167,12 @@ pub(crate) fn create_dir_secure(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn fsync_dir(path: &Path) -> Result<(), PlatformError> {
     let dir = open_dir(path)?;
     fsync(dir.as_fd()).map_err(|_| path_invalid("failed to fsync parent directory"))
 }
 
 /// Atomically replace `dest` with `contents` (0600-capable). Does not unlink `dest` first.
-#[cfg(unix)]
 pub(crate) fn write_atomic_replace(
     dest: &Path,
     contents: &[u8],
@@ -236,7 +215,6 @@ pub(crate) fn write_atomic_replace(
 }
 
 /// Atomically publish `old` to `new` and fail if `new` already exists.
-#[cfg(unix)]
 pub(crate) fn rename_noreplace(old: &Path, new: &Path) -> Result<(), PlatformError> {
     run_publish_hook(new);
     let (old_parent, old_name) = open_parent_dir(old)?;
@@ -257,7 +235,6 @@ pub(crate) fn rename_noreplace(old: &Path, new: &Path) -> Result<(), PlatformErr
     })
 }
 
-#[cfg(unix)]
 pub(crate) fn write_atomic_new(
     dest: &Path,
     contents: &[u8],
@@ -304,14 +281,12 @@ pub(crate) fn write_atomic_new(
     }
 }
 
-#[cfg(unix)]
 struct TmpGuard {
     parent: OwnedFd,
     name: String,
     persist: bool,
 }
 
-#[cfg(unix)]
 impl Drop for TmpGuard {
     fn drop(&mut self) {
         if !self.persist {
@@ -321,10 +296,6 @@ impl Drop for TmpGuard {
 }
 
 pub(crate) fn contained_in(root: &Path, child: &Path) -> Result<(), PlatformError> {
-    #[cfg(windows)]
-    let (root_buf, child_buf) = (normalize_disk_path(root), normalize_disk_path(child));
-    #[cfg(windows)]
-    let (root, child) = (root_buf.as_path(), child_buf.as_path());
     require_absolute(root)?;
     require_absolute(child)?;
     let root_comps: Vec<_> = root.components().collect();
@@ -342,7 +313,6 @@ pub(crate) fn contained_in(root: &Path, child: &Path) -> Result<(), PlatformErro
     Ok(())
 }
 
-#[cfg(unix)]
 pub(crate) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
@@ -366,12 +336,10 @@ pub(crate) fn read_regular_file_bounded(
     Ok(buf)
 }
 
-#[cfg(unix)]
 pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>, PlatformError> {
     read_regular_file_bounded(path, MAX_ASSET_FILE_BYTES)
 }
 
-#[cfg(unix)]
 pub(crate) fn list_files_sorted(dir: &Path) -> Result<Vec<PathBuf>, PlatformError> {
     let mut files = 0usize;
     let mut entries = 0usize;
@@ -404,7 +372,6 @@ fn max_asset_entries() -> usize {
     MAX_ASSET_ENTRIES
 }
 
-#[cfg(unix)]
 fn list_files_sorted_inner(
     dir: &Path,
     depth: usize,
@@ -469,7 +436,6 @@ fn list_files_sorted_inner(
     Ok(names)
 }
 
-#[cfg(unix)]
 pub(crate) fn remove_file_strict(path: &Path) -> Result<(), PlatformError> {
     let Ok((parent, name)) = open_parent_dir(path) else {
         return Ok(());
@@ -484,7 +450,6 @@ pub(crate) fn remove_file_strict(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn remove_file_nofollow(path: &Path) -> Result<(), PlatformError> {
     let (parent, name) = open_parent_dir(path)?;
     match unlinkat(&parent, name.as_os_str(), AtFlags::empty()) {
@@ -494,7 +459,7 @@ pub(crate) fn remove_file_nofollow(path: &Path) -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(all(unix, any(test, target_os = "macos")))]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn remove_empty_dir_nofollow(path: &Path) -> Result<(), PlatformError> {
     let (parent, name) = open_parent_dir(path)?;
     match unlinkat(&parent, name.as_os_str(), AtFlags::REMOVEDIR) {
@@ -503,19 +468,6 @@ pub(crate) fn remove_empty_dir_nofollow(path: &Path) -> Result<(), PlatformError
         Err(_) => Err(path_invalid("failed to remove runtime staging directory")),
     }
 }
-
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-pub use windows::open_host_directory;
-#[cfg(windows)]
-#[allow(unused_imports)]
-pub(crate) use windows::{
-    chmod, create_dir_secure, fsync_dir, list_files_sorted, normalize_disk_path, open_dir,
-    open_file, open_optional_file, read_regular_file, read_regular_file_bounded,
-    remove_empty_dir_nofollow, remove_file_nofollow, remove_file_strict, rename_noreplace,
-    require_regular_file, write_atomic_new, write_atomic_replace,
-};
 
 /// Same-directory workspace that is removed on drop unless published.
 mod workdir;
@@ -582,6 +534,6 @@ fn run_publish_hook(dest: &Path) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "fsutil_tests.rs"]
 mod coverage_tests;

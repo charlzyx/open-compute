@@ -127,10 +127,10 @@ mod handlers;
 mod server;
 mod websocket_handoff;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use handlers::DoResolveRequest;
 use handlers::handle;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use handlers::handle_service_invocation;
 pub use server::*;
 
@@ -291,6 +291,6 @@ fn alarm_unavailable() -> PlatformError {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "binding_backend_tests.rs"]
 mod tests;

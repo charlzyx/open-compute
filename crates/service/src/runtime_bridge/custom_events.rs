@@ -109,7 +109,7 @@ impl WorkerdTransport {
             }
         }
         let response = self
-            .request_endpoint(&endpoint.ingress, request)
+            .request(&endpoint.socket_path, request)
             .await
             .map_err(|_| runtime_unavailable())?;
         if !response.status().is_success() {

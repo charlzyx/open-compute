@@ -5,18 +5,13 @@ use crate::error;
 use crate::store::ArtifactStore;
 use open_compute_core::{CacheConfig, ErrorCode, PlatformError, StartupId};
 use rand::Rng;
-#[cfg(unix)]
 use rustix::fd::{AsFd, OwnedFd};
-#[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, open, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-#[cfg(unix)]
-use std::fs::OpenOptions;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek};
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -26,7 +21,6 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
-#[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
 
 /// Readable cache handle that pins the entry against eviction.
@@ -163,7 +157,6 @@ fn path_invalid(msg: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::PathInvalid, msg)
 }
 
-#[cfg(unix)]
 fn open_dir(path: &Path, create: bool) -> Result<OwnedFd, PlatformError> {
     if create {
         use std::os::unix::fs::DirBuilderExt;
@@ -181,48 +174,11 @@ fn open_dir(path: &Path, create: bool) -> Result<OwnedFd, PlatformError> {
     .map_err(|_| path_invalid("failed to open cache directory"))
 }
 
-#[cfg(unix)]
 fn ensure_real_dir(path: &Path) -> Result<(), PlatformError> {
     let fd = open_dir(path, true)?;
     fchmod(&fd, Mode::RWXU).map_err(|_| path_invalid("failed to set cache permissions"))
 }
 
-#[cfg(all(windows, test))]
-fn open_dir(path: &Path, create: bool) -> Result<File, PlatformError> {
-    if create {
-        ensure_real_dir(path)?;
-    }
-    open_compute_host::open_dir_nofollow(path)
-        .map_err(|_| path_invalid("failed to open cache directory"))
-}
-
-#[cfg(windows)]
-fn ensure_real_dir(path: &Path) -> Result<(), PlatformError> {
-    open_compute_host::validate_host_path_syntax(path)
-        .map_err(|_| path_invalid("failed to validate cache directory"))?;
-    let mut missing = Vec::new();
-    let mut current = path;
-    while !current.exists() {
-        missing.push(current.to_path_buf());
-        current = current
-            .parent()
-            .ok_or_else(|| path_invalid("failed to create cache directory"))?;
-    }
-    for dir in missing.into_iter().rev() {
-        match open_compute_host::create_dir_private(&dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(path_invalid("failed to create cache directory")),
-        }
-    }
-    let dir = open_compute_host::open_dir_nofollow(path)
-        .map_err(|_| path_invalid("failed to open cache directory"))?;
-    drop(dir);
-    open_compute_host::set_private_dir_permissions(path)
-        .map_err(|_| path_invalid("failed to set cache permissions"))
-}
-
-#[cfg(unix)]
 fn ensure_child_dir(parent: &Path, name: &str) -> Result<(), PlatformError> {
     let parent_fd = open_dir(parent, false)?;
     match rustix::fs::mkdirat(&parent_fd, name, Mode::RWXU) {
@@ -242,33 +198,6 @@ fn ensure_child_dir(parent: &Path, name: &str) -> Result<(), PlatformError> {
     fchmod(&child, Mode::RWXU).map_err(|_| path_invalid("failed to set cache permissions"))
 }
 
-#[cfg(windows)]
-fn ensure_child_dir(parent: &Path, name: &str) -> Result<(), PlatformError> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', '\0'])
-        || open_compute_host::validate_host_path_syntax(Path::new(name)).is_err()
-    {
-        return Err(path_invalid("invalid cache directory name"));
-    }
-    let parent_dir = open_compute_host::open_dir_nofollow(parent)
-        .map_err(|_| path_invalid("failed to open cache directory"))?;
-    drop(parent_dir);
-    let child_path = parent.join(name);
-    match open_compute_host::create_dir_private(&child_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(path_invalid("failed to create cache directory")),
-    }
-    let child = open_compute_host::open_dir_nofollow(&child_path)
-        .map_err(|_| path_invalid("cache directory must not be a symlink"))?;
-    drop(child);
-    open_compute_host::set_private_dir_permissions(&child_path)
-        .map_err(|_| path_invalid("failed to set cache permissions"))
-}
-
-#[cfg(unix)]
 fn fsync_dir(path: &Path) -> Result<(), PlatformError> {
     let dir = open(
         path,
@@ -280,20 +209,8 @@ fn fsync_dir(path: &Path) -> Result<(), PlatformError> {
         .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to fsync cache directory"))
 }
 
-#[cfg(windows)]
-fn fsync_dir(path: &Path) -> Result<(), PlatformError> {
-    open_compute_host::sync_dir(path)
-        .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to fsync cache directory"))
-}
-
-#[cfg(unix)]
 fn open_entry_fd(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).open(path)
-}
-
-#[cfg(windows)]
-fn open_entry_fd(path: &Path) -> std::io::Result<File> {
-    open_compute_host::open_regular_nofollow(path, false, false, false)
 }
 
 fn hash_fd(file: &mut File, artifact: &ArtifactRef) -> Result<(), PlatformError> {
@@ -334,14 +251,13 @@ fn is_safe_evict_target(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if open_compute_host::is_reparse_point(&meta) || !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return false;
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     !name.starts_with('.')
 }
 
-#[cfg(unix)]
 fn remove_indexed_entry(root: &Path, digest: &str, dry_run: bool) -> Result<bool, PlatformError> {
     let path = cache_path(root, digest);
     if !is_safe_evict_target(&path) {
@@ -371,33 +287,6 @@ fn remove_indexed_entry(root: &Path, digest: &str, dry_run: bool) -> Result<bool
     Ok(true)
 }
 
-#[cfg(windows)]
-fn remove_indexed_entry(root: &Path, digest: &str, dry_run: bool) -> Result<bool, PlatformError> {
-    let path = cache_path(root, digest);
-    if !is_safe_evict_target(&path) {
-        return Ok(false);
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| path_invalid("invalid cache entry path"))?;
-    let Ok(parent_dir) = open_compute_host::open_dir_nofollow(parent) else {
-        return Ok(false);
-    };
-    drop(parent_dir);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(path_invalid("failed to inspect cache entry")),
-    };
-    if open_compute_host::is_reparse_point(&meta) || !meta.file_type().is_file() {
-        return Ok(false);
-    }
-    if !dry_run {
-        fs::remove_file(&path).map_err(|_| path_invalid("failed to remove cache entry"))?;
-    }
-    Ok(true)
-}
-
 fn cleanup_stale_partials(sha_root: &Path, grace: Duration) {
     let now = SystemTime::now();
     let Ok(shards) = fs::read_dir(sha_root) else {
@@ -408,7 +297,7 @@ fn cleanup_stale_partials(sha_root: &Path, grace: Duration) {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if open_compute_host::is_reparse_point(&meta) || !meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             continue;
         }
         let Ok(ents) = fs::read_dir(&path) else {
@@ -424,7 +313,7 @@ fn cleanup_stale_partials(sha_root: &Path, grace: Duration) {
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if open_compute_host::is_reparse_point(&meta) {
+            if meta.file_type().is_symlink() {
                 continue;
             }
             let Ok(modified) = meta.modified() else {
@@ -452,7 +341,7 @@ fn rebuild_index(sha_root: &Path) -> CacheInner {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if open_compute_host::is_reparse_point(&meta) || !meta.file_type().is_dir() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
             continue;
         }
         let shard_name = shard.file_name();
@@ -477,7 +366,7 @@ fn rebuild_index(sha_root: &Path) -> CacheInner {
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 continue;
             };
-            if open_compute_host::is_reparse_point(&meta) || !meta.file_type().is_file() {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 continue;
             }
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);

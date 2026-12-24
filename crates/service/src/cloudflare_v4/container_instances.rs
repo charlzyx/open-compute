@@ -158,6 +158,6 @@ async fn instance(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "container_instances_tests.rs"]
 mod tests;

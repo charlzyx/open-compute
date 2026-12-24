@@ -20,7 +20,8 @@ impl LocalBackend {
         let root = open_local_root(&config.path, false)?;
         let marker: FormatMarker =
             read_json_bounded(&root, FORMAT_FILE, 64 * 1024).map_err(platform_integrity)?;
-        let available = available_space(&root).map_err(|_| platform_unavailable())?;
+        let stat = rustix::fs::fstatvfs(&root).map_err(|_| platform_unavailable())?;
+        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
         Ok((instance_id, authority_sha256(&marker), available))
     }
 
@@ -64,7 +65,21 @@ impl LocalBackend {
         let root = Arc::new(open_local_root(&config.path, true)?);
         validate_dir(&root).map_err(platform_integrity)?;
         require_local_filesystem(&root)?;
-        let lock = Arc::new(open_lock_handle(&root, LOCK_FILE)?);
+        let lock_fd = openat(
+            &root,
+            LOCK_FILE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| platform_unavailable())?;
+        validate_regular(&lock_fd, None).map_err(platform_integrity)?;
+        flock(&lock_fd, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::DataDirInUse,
+                "local object authority is already owned by another process",
+            )
+        })?;
+        let lock = Arc::new(File::from(lock_fd));
         let marker = load_or_initialize_marker(&root, config, instance_id)?;
         ensure_dir(&root, OBJECTS_DIR).map_err(platform_integrity)?;
         ensure_dir(&root, MULTIPART_DIR).map_err(platform_integrity)?;
@@ -122,7 +137,8 @@ impl LocalBackend {
     }
 
     pub(crate) fn available_bytes(&self) -> Result<u64, BackendError> {
-        available_space(&self.root)
+        let stat = rustix::fs::fstatvfs(&self.root).map_err(|_| BackendError::Unavailable)?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
     pub(crate) async fn put(
@@ -152,8 +168,9 @@ impl LocalBackend {
         self.check_capacity(source.length())?;
         let parent = self.object_parent(key, true)?;
         let partial = format!(".partial-{}", uuid::Uuid::now_v7());
-        let mut guard = PartialGuard::new(dup_dir(&parent)?, partial.clone());
-        let mut file = create_regular(&parent, &partial)?;
+        let mut guard = PartialGuard::new(dup_fd(&parent)?, partial.clone());
+        let partial_fd = create_regular(&parent, &partial)?;
+        let mut file = File::from(partial_fd);
         let header = seal_source(
             &mut file,
             key,
@@ -189,13 +206,24 @@ impl LocalBackend {
             guard.persist = true;
             return Err(BackendError::Unavailable);
         }
-        drop(file);
         match options.mode {
-            PutMode::CreateOnly => {
-                rename_no_overwrite(&parent, partial.as_str(), &parent, OBJECT_FILE)?;
-            }
+            PutMode::CreateOnly => renameat_with(
+                &parent,
+                partial.as_str(),
+                &parent,
+                OBJECT_FILE,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(|error| {
+                if error == rustix::io::Errno::EXIST {
+                    BackendError::PreconditionFailed
+                } else {
+                    BackendError::Unavailable
+                }
+            })?,
             PutMode::Replace | PutMode::IfMatch(_) => {
-                rename_replace(&parent, partial.as_str(), &parent, OBJECT_FILE)?;
+                renameat(&parent, partial.as_str(), &parent, OBJECT_FILE)
+                    .map_err(|_| BackendError::Unavailable)?;
             }
         }
         guard.persist = true;
@@ -203,7 +231,7 @@ impl LocalBackend {
         if self.trip_fault(LocalFaultPoint::AfterPublishRename) {
             return Err(BackendError::Unavailable);
         }
-        sync_dir_handle(&parent)?;
+        fsync(parent.as_fd()).map_err(|_| BackendError::Unavailable)?;
         Ok(header.metadata)
     }
 
@@ -237,7 +265,8 @@ impl LocalBackend {
         let key = key.clone();
         let (file, header, customer, range) = tokio::task::spawn_blocking(move || {
             let parent = backend.object_parent(&key, false)?;
-            let mut file = open_regular(&parent, OBJECT_FILE)?;
+            let fd = open_regular(&parent, OBJECT_FILE)?;
+            let mut file = File::from(fd);
             let header = read_header_from_file(&mut file, &key)?;
             verify_customer(&header, options.customer_key.as_ref())?;
             if options
@@ -287,16 +316,16 @@ impl LocalBackend {
                 Err(BackendError::NotFound) => return Ok(()),
                 Err(error) => return Err(error),
             };
-            match unlink_file(&parent, OBJECT_FILE) {
+            match unlinkat(&parent, OBJECT_FILE, AtFlags::empty()) {
                 Ok(()) => {
                     #[cfg(test)]
                     if backend.trip_fault(LocalFaultPoint::AfterDeleteUnlink) {
                         return Err(BackendError::Unavailable);
                     }
-                    sync_dir_handle(&parent)
+                    fsync(parent.as_fd()).map_err(|_| BackendError::Unavailable)
                 }
-                Err(BackendError::NotFound) => Ok(()),
-                Err(error) => Err(error),
+                Err(error) if error == rustix::io::Errno::NOENT => Ok(()),
+                Err(_) => Err(BackendError::Unavailable),
             }
         })
         .await
@@ -367,7 +396,8 @@ impl LocalBackend {
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
             let multipart = open_child_dir(&backend.root, MULTIPART_DIR)?;
-            create_dir_exact(&multipart, upload_id.as_str())?;
+            mkdirat(&multipart, upload_id.as_str(), Mode::RWXU)
+                .map_err(|_| BackendError::Unavailable)?;
             let upload = open_child_dir(&multipart, &upload_id)?;
             ensure_dir(&upload, PARTS_DIR)?;
             let encryption = customer_key
@@ -384,8 +414,8 @@ impl LocalBackend {
                 status: MultipartStatus::Uploading,
             };
             write_json_create(&upload, MANIFEST_FILE, &manifest)?;
-            sync_dir_handle(&upload)?;
-            sync_dir_handle(&multipart)?;
+            fsync(upload.as_fd()).map_err(|_| BackendError::Unavailable)?;
+            fsync(multipart.as_fd()).map_err(|_| BackendError::Unavailable)?;
             Ok(upload_id)
         })
         .await
@@ -418,8 +448,9 @@ impl LocalBackend {
             let parts = open_child_dir(&upload, PARTS_DIR)?;
             let final_name = format!("{part_number}.ocpart");
             let partial = format!(".partial-{}", uuid::Uuid::now_v7());
-            let mut guard = PartialGuard::new(dup_dir(&parts)?, partial.clone());
-            let mut file = create_regular(&parts, &partial)?;
+            let mut guard = PartialGuard::new(dup_fd(&parts)?, partial.clone());
+            let fd = create_regular(&parts, &partial)?;
+            let mut file = File::from(fd);
             let part_key = multipart_part_key(&key, &upload_id, part_number)?;
             let header = seal_source(
                 &mut file,
@@ -429,10 +460,10 @@ impl LocalBackend {
                 customer_key.as_ref(),
             )?;
             file.sync_all().map_err(|_| BackendError::Unavailable)?;
-            drop(file);
-            rename_replace(&parts, partial.as_str(), &parts, final_name.as_str())?;
+            renameat(&parts, partial.as_str(), &parts, final_name.as_str())
+                .map_err(|_| BackendError::Unavailable)?;
             guard.persist = true;
-            sync_dir_handle(&parts)?;
+            fsync(parts.as_fd()).map_err(|_| BackendError::Unavailable)?;
             Ok(UploadedPart {
                 part_number,
                 etag: header.etag,
@@ -467,9 +498,8 @@ impl LocalBackend {
             validate_upload_id(name)?;
             let upload = open_child_dir(&multipart, name)?;
             let manifest_fd = open_regular(&upload, MANIFEST_FILE)?;
-            let size = regular_size(&manifest_fd)?;
-            budget.charge(size)?;
-            drop(manifest_fd);
+            let stat = fstat(&manifest_fd).map_err(|_| BackendError::Unavailable)?;
+            budget.charge(stat.st_size as u64)?;
             let manifest = read_manifest(&upload)?;
             if manifest.status == MultipartStatus::Uploading && &manifest.key == key {
                 ids.push(name.to_owned());
@@ -511,7 +541,8 @@ impl LocalBackend {
             let mut total = 0_u64;
             for requested in &parts {
                 let name = format!("{}.ocpart", requested.part_number);
-                let mut file = open_regular(&parts_dir, &name)?;
+                let fd = open_regular(&parts_dir, &name)?;
+                let mut file = File::from(fd);
                 let part_key = multipart_part_key(&key, &upload_id, requested.part_number)?;
                 let header = read_header_from_file(&mut file, &part_key)?;
                 verify_customer(&header, customer_key.as_ref())?;
@@ -529,8 +560,9 @@ impl LocalBackend {
             backend.check_capacity(total)?;
             let parent = backend.object_parent(&key, true)?;
             let partial = format!(".partial-{}", uuid::Uuid::now_v7());
-            let mut partial_guard = PartialGuard::new(dup_dir(&parent)?, partial.clone());
-            let mut file = create_regular(&parent, &partial)?;
+            let mut partial_guard = PartialGuard::new(dup_fd(&parent)?, partial.clone());
+            let fd = create_regular(&parent, &partial)?;
+            let mut file = File::from(fd);
             let mut source = MultipartConcatReader { readers };
             let mut header = seal_reader(
                 &mut file,
@@ -540,7 +572,6 @@ impl LocalBackend {
                 manifest.metadata.clone(),
                 customer_key.as_ref(),
             )?;
-            drop(source);
             if header.size != total {
                 return Err(BackendError::Corrupt);
             }
@@ -549,7 +580,6 @@ impl LocalBackend {
             header.metadata.etag = etag;
             write_header(&mut file, &header)?;
             file.sync_all().map_err(|_| BackendError::Unavailable)?;
-            drop(file);
             manifest.status = MultipartStatus::Publishing {
                 etag: header.etag.clone(),
             };
@@ -564,13 +594,14 @@ impl LocalBackend {
                 partial_guard.persist = true;
                 return Err(BackendError::Unavailable);
             }
-            rename_replace(&parent, partial.as_str(), &parent, OBJECT_FILE)?;
+            renameat(&parent, partial.as_str(), &parent, OBJECT_FILE)
+                .map_err(|_| BackendError::Unavailable)?;
             partial_guard.persist = true;
             #[cfg(test)]
             if backend.trip_fault(LocalFaultPoint::MultipartAfterPublish) {
                 return Err(BackendError::Unavailable);
             }
-            sync_dir_handle(&parent)?;
+            fsync(parent.as_fd()).map_err(|_| BackendError::Unavailable)?;
             #[cfg(test)]
             if backend.trip_fault(LocalFaultPoint::MultipartBeforeRetire) {
                 return Err(BackendError::Unavailable);
@@ -614,12 +645,12 @@ impl LocalBackend {
         .map_err(|_| BackendError::Unavailable)?
     }
 
-    fn open_upload(&self, upload_id: &str) -> Result<DirHandle, BackendError> {
+    fn open_upload(&self, upload_id: &str) -> Result<OwnedFd, BackendError> {
         let multipart = open_child_dir(&self.root, MULTIPART_DIR)?;
         open_child_dir(&multipart, upload_id)
     }
 
-    fn object_parent(&self, key: &ObjectKey, create: bool) -> Result<DirHandle, BackendError> {
+    fn object_parent(&self, key: &ObjectKey, create: bool) -> Result<OwnedFd, BackendError> {
         let mut fd = open_child_dir(&self.root, OBJECTS_DIR)?;
         for segment in key.as_str().split('/') {
             if create {
@@ -631,7 +662,8 @@ impl LocalBackend {
     }
 
     fn check_capacity(&self, additional: u64) -> Result<(), BackendError> {
-        let available = available_space(&self.root)?;
+        let stat = rustix::fs::fstatvfs(&self.root).map_err(|_| BackendError::Unavailable)?;
+        let available = stat.f_bavail.saturating_mul(stat.f_frsize);
         if available < self.free_space_hard_bytes.saturating_add(additional) {
             return Err(BackendError::Capacity);
         }
@@ -700,9 +732,10 @@ impl LocalBackend {
                     continue;
                 }
                 let part_number = parse_part_name(part_name)?;
-                let mut file = open_regular(&parts, part_name)?;
-                let size = regular_size(&file)?;
-                budget.charge(size.min(HEADER_BYTES as u64))?;
+                let fd = open_regular(&parts, part_name)?;
+                let stat = fstat(&fd).map_err(|_| BackendError::Unavailable)?;
+                budget.charge((stat.st_size as u64).min(HEADER_BYTES as u64))?;
+                let mut file = File::from(fd);
                 let part_key = multipart_part_key(&manifest.key, name, part_number)?;
                 let _ = read_header_from_file(&mut file, &part_key)?;
             }
@@ -722,6 +755,6 @@ impl LocalBackend {
                 retire_upload_dir(&self.root, name)?;
             }
         }
-        sync_dir_handle(&multipart)
+        fsync(multipart.as_fd()).map_err(|_| BackendError::Unavailable)
     }
 }

@@ -24,7 +24,7 @@ async fn upgrade_replaces_binary_and_restarts_instances() {
     let config = write_loadable_config(temp.path());
     registry
         .register(
-            &canonical_path(&config),
+            &config.canonicalize().unwrap(),
             ServiceScope::User,
             SystemTime::now(),
         )

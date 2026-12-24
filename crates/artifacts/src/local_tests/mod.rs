@@ -12,7 +12,6 @@ use open_compute_core::{
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -116,32 +115,18 @@ mod put_delete_and_fsync_faults_recover_without_torn_objects;
 
 mod multipart_commit_and_abort_faults_reconcile_from_durable_intent;
 
-fn set_private_file(path: &Path) {
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-    #[cfg(windows)]
-    open_compute_host::set_private_file_permissions(path).unwrap();
-}
-
-fn set_private_dir(path: &Path) {
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    #[cfg(windows)]
-    open_compute_host::set_private_dir_permissions(path).unwrap();
-}
-
 fn set_multipart_status(root: &Path, upload_id: &str, status: serde_json::Value) {
     let path = root.join("multipart").join(upload_id).join("manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     manifest["status"] = status;
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    set_private_file(&path);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn write_private(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
-    set_private_file(path);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn regular_files(root: &Path) -> Vec<PathBuf> {

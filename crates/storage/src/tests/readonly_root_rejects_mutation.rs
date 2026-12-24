@@ -1,10 +1,7 @@
-#[cfg(unix)]
 use super::*;
 
-#[cfg(unix)]
 #[test]
 fn readonly_root_rejects_mutation() {
-    use std::os::unix::fs::PermissionsExt;
     let (_tmp, root) = unique_root();
     let config = storage_config(&root);
     let owned = DataDir::acquire(&config).expect("create");

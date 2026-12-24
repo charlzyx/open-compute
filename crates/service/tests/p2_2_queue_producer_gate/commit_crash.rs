@@ -110,18 +110,11 @@ fn p2_2_sigkill_after_commit_preserves_message_and_counters() {
         assert!(Instant::now() < deadline, "commit child marker timed out");
         std::thread::sleep(Duration::from_millis(10));
     }
-    #[cfg(unix)]
-    {
-        let status = Command::new("/bin/kill")
-            .args(["-KILL", &child.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    #[cfg(windows)]
-    {
-        child.0.kill().unwrap();
-    }
+    let status = Command::new("/bin/kill")
+        .args(["-KILL", &child.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
     assert!(!child.0.wait().unwrap().success());
     let reopened = SchedulerStore::open(&database, 1_000, 100, account).unwrap();
     let metrics = reopened.queue_metrics(queue, 1, 1).unwrap();

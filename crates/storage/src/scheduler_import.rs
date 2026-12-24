@@ -235,7 +235,8 @@ fn import_inner(
             .try_exists()
             .map_err(|_| failed("cannot inspect scheduler import files"))?
         {
-            crate::fs::sync_file(&path)
+            std::fs::File::open(path)
+                .and_then(|file| file.sync_all())
                 .map_err(|_| failed("cannot sync scheduler import files"))?;
         }
     }

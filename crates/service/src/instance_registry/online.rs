@@ -10,7 +10,7 @@ impl InstanceRegistry {
         autostart: bool,
         expected: &[InstanceRecord],
     ) -> Result<(InstanceRecord, crate::run::daemon_control::RegisteredTokens), PlatformError> {
-        let loaded = crate::config_load::load_absolute_platform_config(config_path)?;
+        let loaded = crate::config_load::load_platform_config_from(config_path, Path::new("/"))?;
         if expected
             .iter()
             .any(|record| record.config_path() == loaded.path)

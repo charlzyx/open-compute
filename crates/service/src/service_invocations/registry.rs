@@ -47,7 +47,7 @@ impl ServiceInvocationRegistry {
         self
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn with_deadline(
         storage: Arc<open_compute_storage::PlatformStorage>,
         pins: VersionPins,
@@ -606,7 +606,7 @@ impl ServiceInvocationRegistry {
         self.local_extensions.private_http_by_name(&name).cloned()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn test_extension_session(&self, name: &str) -> String {
         let identity = token();
         self.inner

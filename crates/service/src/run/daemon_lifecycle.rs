@@ -50,7 +50,10 @@ impl OfflineInstanceOwner {
         record: &InstanceRecord,
         dry_run: bool,
     ) -> Result<Self, PlatformError> {
-        let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
+        let loaded = crate::config_load::load_platform_config_from(
+            record.config_path(),
+            std::path::Path::new("/"),
+        )?;
         let data = &loaded.config.data;
         if crate::instance_registry::validate_instance_data_path(root, &data.path)?
             != std::path::Path::new(&record.data_path)
@@ -174,7 +177,10 @@ pub(crate) fn validate_registered_tokens(
     let admin = crate::auth::resolve_admin_auth(&server.admin_auth)?;
     let mut credentials: Vec<daemon_control::RegisteredTokens> = Vec::with_capacity(records.len());
     for record in records {
-        let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
+        let loaded = crate::config_load::load_platform_config_from(
+            record.config_path(),
+            std::path::Path::new("/"),
+        )?;
         let deployer = crate::auth::resolve_bearer_auth(&loaded.config.auth.deployer_auth)?;
         let read_only = crate::auth::resolve_bearer_auth(&loaded.config.auth.read_only_auth)?;
         let conflict = deployer.expose() == read_only.expose()
@@ -252,10 +258,6 @@ pub(super) fn handle_daemon_command(
         daemon_control::ControlRequest::List => Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
             "list is not a lifecycle command",
-        )),
-        daemon_control::ControlRequest::ShutdownDaemon => Err(PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "daemon shutdown is handled by the run loop",
         )),
         daemon_control::ControlRequest::CaddyStatus
         | daemon_control::ControlRequest::CaddyReload
@@ -421,7 +423,10 @@ fn refresh_stopped_instance(
                 "registered identity changed",
             )
         })?;
-    let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
+    let loaded = crate::config_load::load_platform_config_from(
+        record.config_path(),
+        std::path::Path::new("/"),
+    )?;
     if record.public_base_domain.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -456,7 +461,8 @@ fn attach_instance(
     shutdowns: &mut Vec<watch::Sender<bool>>,
     daemon: Option<&daemon_control::DaemonApi>,
 ) -> Result<(), PlatformError> {
-    let candidate = crate::config_load::load_absolute_platform_config(config_path)?;
+    let candidate =
+        crate::config_load::load_platform_config_from(config_path, std::path::Path::new("/"))?;
     if candidate.config.public_gateway.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -521,6 +527,6 @@ fn update_gateway_domain_records(
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "daemon_lifecycle_tests.rs"]
 mod tests;

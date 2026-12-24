@@ -63,11 +63,10 @@ impl Provider {
     }
 
     pub(super) fn config(&self) -> AiConfig {
-        let tokenizer = crate::common::canonicalize_local(
-            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/tokenizer-word-level.json"),
-        )
-        .unwrap();
+        let tokenizer = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tokenizer-word-level.json")
+            .canonicalize()
+            .unwrap();
         let digest = hex::encode(Sha256::digest(std::fs::read(&tokenizer).unwrap()));
         let mut config = AiConfig::default();
         for (name, path, protocol) in [

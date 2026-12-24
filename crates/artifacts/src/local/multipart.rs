@@ -30,23 +30,25 @@ pub(super) fn encryption_header_with_nonce(
     })
 }
 
-pub(super) fn read_manifest(upload: &DirHandle) -> Result<MultipartManifest, BackendError> {
+pub(super) fn read_manifest(upload: &OwnedFd) -> Result<MultipartManifest, BackendError> {
     read_json_bounded(upload, MANIFEST_FILE, 64 * 1024)
 }
 
 pub(super) fn read_json_bounded<T: DeserializeOwned>(
-    parent: &DirHandle,
+    parent: &OwnedFd,
     name: &str,
     limit: u64,
 ) -> Result<T, BackendError> {
-    let mut file = open_regular(parent, name)?;
-    let size = regular_size(&file)?;
+    let fd = open_regular(parent, name)?;
+    let stat = fstat(&fd).map_err(|_| BackendError::Unavailable)?;
+    let size = u64::try_from(stat.st_size).map_err(|_| BackendError::Corrupt)?;
     if size == 0 || size > limit {
         return Err(BackendError::Corrupt);
     }
     let capacity = usize::try_from(size).map_err(|_| BackendError::Corrupt)?;
     let mut bytes = Vec::with_capacity(capacity);
-    file.read_to_end(&mut bytes)
+    File::from(fd)
+        .read_to_end(&mut bytes)
         .map_err(|_| BackendError::Corrupt)?;
     if bytes.len() != capacity {
         return Err(BackendError::Corrupt);
@@ -54,16 +56,17 @@ pub(super) fn read_json_bounded<T: DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|_| BackendError::Corrupt)
 }
 
-pub(super) fn retire_upload_dir(root: &DirHandle, upload_id: &str) -> Result<(), BackendError> {
+pub(super) fn retire_upload_dir(root: &OwnedFd, upload_id: &str) -> Result<(), BackendError> {
     let multipart = open_child_dir(root, MULTIPART_DIR)?;
     let retired_name = format!(".gc-{upload_id}");
-    rename_replace(&multipart, upload_id, &multipart, retired_name.as_str())?;
-    sync_dir_handle(&multipart)?;
+    renameat(&multipart, upload_id, &multipart, retired_name.as_str())
+        .map_err(|_| BackendError::Unavailable)?;
+    fsync(multipart.as_fd()).map_err(|_| BackendError::Unavailable)?;
     remove_retired_upload(&multipart, &retired_name)
 }
 
 pub(super) fn remove_retired_upload(
-    multipart: &DirHandle,
+    multipart: &OwnedFd,
     retired_name: &str,
 ) -> Result<(), BackendError> {
     let upload = open_child_dir(multipart, retired_name)?;
@@ -78,11 +81,11 @@ pub(super) fn remove_retired_upload(
                 }
                 let fd = open_regular(&parts, name)?;
                 validate_regular(&fd, None)?;
-                drop(fd);
-                unlink_file(&parts, name)?;
+                unlinkat(&parts, name, AtFlags::empty()).map_err(|_| BackendError::Unavailable)?;
             }
-            sync_dir_handle(&parts)?;
-            unlink_dir(&upload, PARTS_DIR)?;
+            fsync(parts.as_fd()).map_err(|_| BackendError::Unavailable)?;
+            unlinkat(&upload, PARTS_DIR, AtFlags::REMOVEDIR)
+                .map_err(|_| BackendError::Unavailable)?;
         }
         Err(BackendError::NotFound) => {}
         Err(error) => return Err(error),
@@ -96,12 +99,11 @@ pub(super) fn remove_retired_upload(
         }
         let fd = open_regular(&upload, name)?;
         validate_regular(&fd, None)?;
-        drop(fd);
-        unlink_file(&upload, name)?;
+        unlinkat(&upload, name, AtFlags::empty()).map_err(|_| BackendError::Unavailable)?;
     }
-    sync_dir_handle(&upload)?;
-    unlink_dir(multipart, retired_name)?;
-    sync_dir_handle(multipart)
+    fsync(upload.as_fd()).map_err(|_| BackendError::Unavailable)?;
+    unlinkat(multipart, retired_name, AtFlags::REMOVEDIR).map_err(|_| BackendError::Unavailable)?;
+    fsync(multipart.as_fd()).map_err(|_| BackendError::Unavailable)
 }
 
 pub(super) fn multipart_part_key(

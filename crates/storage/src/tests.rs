@@ -25,8 +25,9 @@ use open_compute_core::{
 };
 use rusqlite::Connection;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
@@ -53,9 +54,7 @@ fn unique_root() -> (TempDir, PathBuf) {
     (tmp, root)
 }
 
-#[cfg(unix)]
 fn restore_writable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {

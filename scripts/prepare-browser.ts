@@ -11,7 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { absoluteDestination, repository, sha256 } from "./workerd-archive.ts";
 
@@ -62,17 +62,19 @@ if (
   !destination ||
   !isAbsolute(source) ||
   /[\r\n]/.test(source) ||
-  source.split(/[\\/]/).includes("..") ||
+  source.split("/").includes("..") ||
   (await realpath(source)) !== source
 )
   throw new Error(
     "--source and --dest are required absolute paths without symlinks",
   );
 const input = await lstat(source);
-const unsafeMode =
-  process.platform !== "win32" &&
-  (Boolean(input.mode & 0o022) || !(input.mode & 0o100));
-if (!input.isFile() || unsafeMode || input.size > 1024 * 1024 * 1024)
+if (
+  !input.isFile() ||
+  input.mode & 0o022 ||
+  !(input.mode & 0o100) ||
+  input.size > 1024 * 1024 * 1024
+)
   throw new Error("unsafe browser executable");
 const binary = await readFile(source);
 const binarySha256 = sha256(binary);
@@ -122,14 +124,12 @@ try {
     mode: constants.COPYFILE_FICLONE,
     filter: async (path) => {
       const entry = await lstat(path);
-      const unsafeEntryMode =
-        process.platform !== "win32" && Boolean(entry.mode & 0o022);
-      if ((!entry.isFile() && !entry.isDirectory()) || unsafeEntryMode)
+      if ((!entry.isFile() && !entry.isDirectory()) || entry.mode & 0o022)
         throw new Error("unsafe browser installation entry");
       return true;
     },
   });
-  const executable = join(target, basename(source));
+  const executable = join(target, source.split("/").at(-1) ?? "");
   if (sha256(await readFile(executable)) !== binarySha256)
     throw new Error("browser executable changed during preparation");
   child = spawn(

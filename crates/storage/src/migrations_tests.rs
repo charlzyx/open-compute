@@ -1165,6 +1165,8 @@ fn local_extension_migration_rejects_old_service_descriptors_atomically() {
 
 #[test]
 fn browser_migration_rejects_retained_worker_identity_without_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
     for retained in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control.sqlite");
@@ -1194,7 +1196,7 @@ fn browser_migration_rejects_retained_worker_identity_without_mutation() {
                 .unwrap();
         }
         drop(connection);
-        crate::fs::chmod(&path, 0o600).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let before = std::fs::read(&path).unwrap();
         let result =
             ControlDb::preflight_migrations(&path, 100, &DeterministicClock::new(UNIX_EPOCH));

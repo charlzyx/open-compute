@@ -370,17 +370,6 @@ export class DoHost extends DurableObject<DoHostEnv> {
     return this.#tenantTransition(() => this.#loadTenant(authority));
   }
 
-  async #resetTenantFacets(reason: string): Promise<void> {
-    this.#classes.clear();
-    this.#revokeContainers();
-    this.#nativeFacets.revoke();
-    this.#nativeFacets = this.env.WORKER_LOADER_FACTORY.getFacets(
-      this.ctx.facets,
-    );
-    await this.ctx.facets.abort("tenant", reason);
-    await this.#abortRegisteredFacets(undefined, reason);
-  }
-
   async #loadTenant(authority: TenantDoAuthority) {
     const prior = this.#meta();
     if (prior && authority.routeGeneration < Number(prior.route_generation)) {
@@ -400,7 +389,17 @@ export class DoHost extends DurableObject<DoHostEnv> {
       throw bindingError("DO_INTERNAL_PROTOCOL_ERROR");
     }
     if (prior && authority.routeGeneration > Number(prior.route_generation)) {
-      await this.#resetTenantFacets("version-generation-advanced");
+      this.#classes.clear();
+      this.#revokeContainers();
+      this.#nativeFacets.revoke();
+      this.#nativeFacets = this.env.WORKER_LOADER_FACTORY.getFacets(
+        this.ctx.facets,
+      );
+      await this.ctx.facets.abort("tenant", "version-generation-advanced");
+      await this.#abortRegisteredFacets(
+        undefined,
+        "version-generation-advanced",
+      );
     }
     const cls = await this.#loadedClass(authority, authority.className, [], {});
     const facet = this.ctx.facets.get("tenant", () => ({
@@ -440,32 +439,16 @@ export class DoHost extends DurableObject<DoHostEnv> {
     }
     const authority = authorityFromHeaders(request.headers);
     if (operation === "container-start") {
-      const loadContainer = async () => {
-        const prior = this.#meta();
-        const reused =
-          prior !== null &&
-          prior !== undefined &&
-          Number(prior.route_generation) === authority.routeGeneration;
+      const { facet, grant } = await this.#tenantTransition(async () => {
         const facet = await this.#loadTenant(authority);
         const [grant] = this.#nativeContainers;
         if (this.#nativeContainers.size !== 1 || grant === undefined)
           throw bindingError("CONTAINER_UNAVAILABLE");
-        return { facet, grant, reused };
-      };
-      let target = await this.#tenantTransition(loadContainer);
+        return { facet, grant };
+      });
       // The native Container start requires an already registered tenant facet.
-      try {
-        await target.facet.__openComputeInitialize();
-      } catch (error) {
-        if (!target.reused) throw error;
-        // An earlier alarm during rollout stop can break the lazy tenant facet.
-        target = await this.#tenantTransition(async () => {
-          await this.#resetTenantFacets("container-start-recovery");
-          return loadContainer();
-        });
-        await target.facet.__openComputeInitialize();
-      }
-      await target.grant.start();
+      await facet.__openComputeInitialize();
+      await grant.start();
       return Response.json({ started: true });
     }
     if (operation === "alarm" || operation === "alarm-repair") {

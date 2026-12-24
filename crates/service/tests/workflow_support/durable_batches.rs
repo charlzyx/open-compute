@@ -151,11 +151,8 @@ async fn production_batches_enforce_join_limits_and_replay_large_outputs() {
     }
     stop.send(true).unwrap();
     kernel.await.unwrap().unwrap();
-    // Close backend and SchedulerStore handles before dropping harness's temp directory on Windows.
-    harness.quiesce().await;
+    harness.stop().await;
     backend.await.unwrap().unwrap();
-    drop(store);
-    drop(harness);
 }
 
 const SOURCE: &str = r#"

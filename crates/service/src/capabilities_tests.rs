@@ -49,11 +49,7 @@ fn browser_capabilities_expose_only_configured_numeric_limits() {
             }),
         },
         BrowserBackendConfig::Managed {
-            executable: if cfg!(windows) {
-                r"C:\private\runtime\chrome-headless-shell.exe".into()
-            } else {
-                "/private/runtime/chrome-headless-shell".into()
-            },
+            executable: "/private/runtime/chrome-headless-shell".into(),
             browser_idle_timeout_ms: 30_000,
             shutdown_grace_ms: 3_000,
         },

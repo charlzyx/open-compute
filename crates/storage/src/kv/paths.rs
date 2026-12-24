@@ -195,7 +195,11 @@ impl KvPaths {
         let resource_dir = self.root.join(WRITE_STAGING_DIR).join(resource.to_string());
         fs::create_dir_secure(&resource_dir)?;
         let path = resource_dir.join(request_id);
-        let file = open_compute_host::open_regular_nofollow(&path, true, true, true)
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
             .map_err(|_| PlatformError::new(ErrorCode::PathInvalid, "failed to stage KV value"))?;
         file.sync_all().map_err(|_| {
             PlatformError::new(ErrorCode::PathInvalid, "failed to sync KV staging file")
@@ -307,6 +311,8 @@ fn invariant() -> PlatformError {
         "KV physical identity invariant failed",
     )
 }
+
+use std::os::unix::fs::OpenOptionsExt as _;
 
 #[cfg(test)]
 #[path = "paths_tests.rs"]

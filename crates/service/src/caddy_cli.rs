@@ -235,8 +235,6 @@ async fn run(
             max_stderr: 64 * 1024,
             redactor: Redactor::new(),
             lease: Some(cwd.join("tool.lease")),
-            #[cfg(windows)]
-            limits: None,
         },
     )
     .await
@@ -295,17 +293,11 @@ fn io_error() -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
-    #[cfg(windows)]
-    use std::os::windows::process::ExitStatusExt as _;
 
     fn output(status: i32) -> open_compute_runtime::BoundedOutput {
         open_compute_runtime::BoundedOutput {
-            #[cfg(unix)]
             status: Some(std::process::ExitStatus::from_raw(status)),
-            #[cfg(windows)]
-            status: Some(std::process::ExitStatus::from_raw(status as u32)),
             stdout: Vec::new(),
             stderr: Vec::new(),
             timed_out: false,

@@ -10,7 +10,6 @@ import {
   join,
   relative,
   resolve,
-  sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,7 +52,7 @@ async function pythonConfig(project: string, mode?: string) {
   if (
     !moduleDirectory ||
     moduleDirectory === ".." ||
-    moduleDirectory.startsWith(`..${sep}`) ||
+    moduleDirectory.startsWith("../") ||
     isAbsolute(moduleDirectory)
   )
     throw new Error(
@@ -91,22 +90,12 @@ export async function findPyWrangler(
   project: string,
   path = process.env.PATH ?? "",
 ): Promise<string> {
-  const names =
-    process.platform === "win32"
-      ? ["pywrangler.exe", "pywrangler"]
-      : ["pywrangler"];
   const candidates = [
-    ...(process.platform === "win32"
-      ? [
-          join(project, ".venv/Scripts/pywrangler.exe"),
-          join(project, ".venv/bin/pywrangler.exe"),
-        ]
-      : []),
     join(project, ".venv/bin/pywrangler"),
     ...path
       .split(delimiter)
       .filter(Boolean)
-      .flatMap((dir) => names.map((name) => join(dir, name))),
+      .map((dir) => join(dir, "pywrangler")),
   ];
   for (const candidate of candidates) {
     if (await executable(candidate)) return resolve(candidate);
@@ -187,7 +176,7 @@ export async function buildPython(
     if (
       !scope ||
       scope === ".." ||
-      scope.startsWith(`..${sep}`) ||
+      scope.startsWith("../") ||
       isAbsolute(scope) ||
       !(await stat(assets)).isDirectory()
     )

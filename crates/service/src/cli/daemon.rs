@@ -58,7 +58,7 @@ pub(super) fn run_scope_command(
                     writeln!(out, "OCD_RESTARTED {}", scope.as_str()).map_err(|_| io_failed())?;
                 }
                 Command::Logs { follow } => {
-                    manager.stream_logs(scope, *follow, out)?;
+                    write!(out, "{}", manager.logs(scope, *follow)?).map_err(|_| io_failed())?;
                 }
                 _ => unreachable!("matched daemon service command"),
             }

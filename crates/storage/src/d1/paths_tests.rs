@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt as _;
 
 #[test]
 fn typed_paths_reject_wrong_parents_content_and_operation_symlinks() {
@@ -46,7 +47,7 @@ fn typed_paths_reject_wrong_parents_content_and_operation_symlinks() {
     let snapshot_key = D1Paths::snapshot_key(account, resource, 0);
     let snapshot_staging = paths.snapshot_staging_path(account, resource, 0).unwrap();
     std::fs::write(&snapshot_staging, b"snapshot").unwrap();
-    fs::chmod(&snapshot_staging, 0o600).unwrap();
+    std::fs::set_permissions(&snapshot_staging, std::fs::Permissions::from_mode(0o600)).unwrap();
     let snapshot = paths
         .publish_snapshot(&snapshot_staging, account, resource, 0)
         .unwrap();
@@ -117,7 +118,7 @@ fn typed_paths_reject_wrong_parents_content_and_operation_symlinks() {
         .root()
         .join(".staging")
         .join(format!("{resource}.{}", uuid::Uuid::now_v7().hyphenated()));
-    fs::create_dir_link_for_test(temp.path(), &linked);
+    std::os::unix::fs::symlink(temp.path(), &linked).unwrap();
     assert_eq!(
         paths.staging_candidates(resource).unwrap_err().code(),
         ErrorCode::D1IdentityMismatch

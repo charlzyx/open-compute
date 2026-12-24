@@ -21,10 +21,10 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
         .unwrap();
     let do_file = do_root.join("state.bin");
     fs::write(&do_file, b"opaque-do-state").unwrap();
-    sfs::chmod(&do_file, 0o600).unwrap();
+    fs::set_permissions(&do_file, fs::Permissions::from_mode(0o600)).unwrap();
     let outside = tmp.path().join("outside");
     fs::write(&outside, b"outside").unwrap();
-    sfs::create_dir_link_for_test(tmp.path(), &do_root.join("forbidden-link"));
+    std::os::unix::fs::symlink(&outside, do_root.join("forbidden-link")).unwrap();
     storage
         .bind_object_authority(ObjectStorageKind::Local, &[0xdd; 32])
         .unwrap();
@@ -56,7 +56,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
     for relative in ["", "objects", "refs"] {
         let path = git.join(relative);
         fs::create_dir(&path).unwrap();
-        sfs::chmod(&path, 0o700).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     for (name, bytes) in [
         ("HEAD", b"ref: refs/heads/main\n".as_slice()),
@@ -65,7 +65,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
     ] {
         let path = git.join(name);
         fs::write(&path, bytes).unwrap();
-        sfs::chmod(&path, 0o600).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     drop(storage);
 
@@ -130,7 +130,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
                 .collect::<Vec<_>>())
             .ok()
     );
-    sfs::remove_dir_link_for_test(&do_root.join("forbidden-link"));
+    fs::remove_file(do_root.join("forbidden-link")).unwrap();
     request.release.snapshot_format_version = 2;
     assert_eq!(
         crate::platform_snapshot::prepare_platform_snapshot(&data_dir, &request)
@@ -161,7 +161,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
     prepared.manifest.label.pop();
     reject_artifact_restore_faults(
         &prepared,
-        &sfs::canonicalize_local(tmp.path()).unwrap(),
+        &fs::canonicalize(tmp.path()).unwrap(),
         &git,
         key.fingerprint(),
     );
@@ -240,7 +240,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
     fs::write(&extra_file, b"untouched").unwrap();
     for fault in [&extra_file, &nested_link] {
         if fault == &nested_link {
-            sfs::create_dir_link_for_test(tmp.path(), fault);
+            std::os::unix::fs::symlink(&outside, fault).unwrap();
         }
         assert_rejected(
             &request,
@@ -249,11 +249,7 @@ fn p1_offline_snapshot_is_standalone_authenticated_and_rejects_do_symlinks() {
         );
         assert!(fs::symlink_metadata(fault).is_ok());
         assert_eq!(fs::read(git.join("HEAD")).unwrap(), head_before);
-        if fault == &nested_link {
-            sfs::remove_dir_link_for_test(fault);
-        } else {
-            fs::remove_file(fault).unwrap();
-        }
+        fs::remove_file(fault).unwrap();
     }
 
     fs::create_dir(&staging).unwrap();
@@ -331,11 +327,7 @@ fn reject_artifact_restore_faults(
     use crate::platform_restore::RestoreTarget;
     use open_compute_core::SnapshotFileRole;
     use sha2::{Digest as _, Sha256};
-
-    let dir_identity = |path: &Path| {
-        let dir = open_compute_host::open_dir_nofollow(path).unwrap();
-        open_compute_host::file_identity(&dir).unwrap()
-    };
+    use std::os::unix::fs::MetadataExt as _;
 
     let repo = format!(
         "artifacts/git/{}",
@@ -358,7 +350,7 @@ fn reject_artifact_restore_faults(
     ] {
         let target = parent.join(fault);
         fs::create_dir(&target).unwrap();
-        let inode = dir_identity(&target);
+        let inode = fs::metadata(&target).unwrap().ino();
         let restore = RestoreTarget::acquire(&target).unwrap();
         let staging = restore.staging_root().to_path_buf();
         let mut manifest = prepared.manifest.clone();
@@ -411,7 +403,7 @@ fn reject_artifact_restore_faults(
             manifest.files.push(entry);
         }
         if fault == "symlink-in-staging" {
-            sfs::create_dir_link_for_test(git, &staging.join("unexpected-link"));
+            std::os::unix::fs::symlink(git.join("HEAD"), staging.join("unexpected-link")).unwrap();
         }
         let scheduler_before = if matches!(fault, "legacy-scheduler" | "wrong-scheduler-schema") {
             let path = restore.destination_for("scheduler.sqlite").unwrap();
@@ -426,7 +418,7 @@ fn reject_artifact_restore_faults(
             } else {
                 fs::copy(staging.join("control.sqlite"), &path).unwrap();
             }
-            sfs::chmod(&path, 0o600).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             let bytes = fs::read(path).unwrap();
             manifest.files.push(open_compute_core::SnapshotFileV1 {
                 role: SnapshotFileRole::SchedulerSqlite,
@@ -468,10 +460,9 @@ fn reject_artifact_restore_faults(
                 "refs/heads",
                 "refs/tags",
             ] {
-                let dir_path = target.join(&repo).join(dir);
-                let metadata = fs::metadata(&dir_path).unwrap();
+                let metadata = fs::metadata(target.join(&repo).join(dir)).unwrap();
                 assert!(metadata.is_dir(), "{dir}");
-                sfs::assert_private_for_test(&dir_path, 0o700);
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
             }
             assert_eq!(
                 fs::read(target.join("operations/last-restore.json")).unwrap(),
@@ -510,7 +501,7 @@ fn reject_artifact_restore_faults(
         };
         assert_eq!(error.code(), code, "{fault}: {error:?}");
         assert_eq!(error.message(), message, "{fault}");
-        assert_eq!(dir_identity(&target), inode, "{fault}");
+        assert_eq!(fs::metadata(&target).unwrap().ino(), inode, "{fault}");
         if fault == "published-target-occupied" {
             assert_eq!(fs::read(&occupied).unwrap(), b"late occupant");
             assert_eq!(fs::read_dir(&target).unwrap().count(), 1);

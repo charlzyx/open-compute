@@ -7,7 +7,6 @@ import {
   hostTarget,
   repository,
   sha256,
-  targetExecutableName,
 } from "./workerd-archive.ts";
 
 const maxArchive = 32 * 1024 * 1024;
@@ -17,7 +16,6 @@ const targets = [
   "darwin-x64",
   "linux-arm64",
   "linux-x64",
-  "windows-x64",
 ] as const;
 
 function record(value: unknown): Record<string, unknown> {
@@ -97,7 +95,7 @@ export async function verifyCaddyBinary(
   if (
     !metadata.isFile() ||
     metadata.size > maxBinary ||
-    (process.platform !== "win32" && (metadata.mode & 0o111) === 0) ||
+    (metadata.mode & 0o111) === 0 ||
     sha256(await readFile(path)) !== pin.binarySha256
   ) {
     throw new Error("prepared Caddy does not match the formal pin");
@@ -124,7 +122,7 @@ export async function verifyCaddyBinary(
   if (
     modules.error ||
     modules.status !== 0 ||
-    !modules.stdout.split(/\r?\n/).includes("dns.providers.opencompute")
+    !modules.stdout.split("\n").includes("dns.providers.opencompute")
   ) {
     throw new Error("verified Caddy is missing the open-compute DNS module");
   }
@@ -161,11 +159,11 @@ export async function prepareCaddy(
   const binary = gunzipSync(archive, { maxOutputLength: maxBinary });
   if (sha256(binary) !== pin.binarySha256)
     throw new Error("Caddy binary SHA-256 does not match the formal pin");
-  const output = join(directory, targetExecutableName("caddy", pin.target));
+  const output = join(directory, "caddy");
   const file = await open(output, "wx", 0o600);
   try {
     await file.writeFile(binary);
-    if (process.platform !== "win32") await file.chmod(0o500);
+    await file.chmod(0o500);
     await file.sync();
   } finally {
     await file.close();

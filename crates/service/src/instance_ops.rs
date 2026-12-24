@@ -276,5 +276,5 @@ fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::ConfigInvalid, "failed to write command output")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

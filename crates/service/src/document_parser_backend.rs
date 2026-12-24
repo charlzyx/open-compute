@@ -6,7 +6,7 @@ mod protocol;
 use axum::body::to_bytes;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
@@ -657,6 +657,6 @@ fn remaining(deadline: Instant) -> Result<Duration, ErrorCode> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "document_parser_backend_tests.rs"]
 mod tests;

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -9,9 +8,8 @@ import { loadPortableFixtures } from "./adapters/fixtures.ts";
 import { canonicalJson, observe } from "./adapters/observations.ts";
 import { cloudflareProject, openComputeProject } from "./adapters/projects.ts";
 
-async function fixture(t, overrides = {}) {
+async function fixture(overrides = {}) {
   const root = await mkdtemp(join(tmpdir(), "open-compute-portable-fixture-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, "workers", "portable");
   await mkdir(join(directory, "src"), { recursive: true });
   await writeFile(
@@ -46,8 +44,8 @@ async function fixture(t, overrides = {}) {
   return root;
 }
 
-test("portable fixture schema is strict and its digest covers the whole fixture", async (t) => {
-  const root = await fixture(t);
+test("portable fixture schema is strict and its digest covers the whole fixture", async () => {
+  const root = await fixture();
   const [loaded] = await loadPortableFixtures(root);
   assert.equal(loaded.id, "workers/portable/example");
   assert.equal(loaded.observations[0].body instanceof Uint8Array, true);
@@ -57,7 +55,7 @@ test("portable fixture schema is strict and its digest covers the whole fixture"
   const [changed] = await loadPortableFixtures(root);
   assert.notEqual(changed.sourceSha256, original);
 
-  const bound = await fixture(t, {
+  const bound = await fixture({
     bindings: { KV: { type: "kv_namespace" } },
     cleanup: {
       cloudflare: ["worker", "kv_namespace"],
@@ -66,7 +64,7 @@ test("portable fixture schema is strict and its digest covers the whole fixture"
   });
   const [loadedBound] = await loadPortableFixtures(bound);
   assert.deepEqual(loadedBound.bindings, { KV: { type: "kv_namespace" } });
-  const r2Bound = await fixture(t, {
+  const r2Bound = await fixture({
     bindings: { BUCKET: { type: "r2_bucket" } },
     cleanup: {
       cloudflare: ["worker", "r2_bucket"],
@@ -75,7 +73,7 @@ test("portable fixture schema is strict and its digest covers the whole fixture"
   });
   const [loadedR2Bound] = await loadPortableFixtures(r2Bound);
   assert.deepEqual(loadedR2Bound.bindings, { BUCKET: { type: "r2_bucket" } });
-  const productBound = await fixture(t, {
+  const productBound = await fixture({
     bindings: {
       OBJECTS: { type: "do_namespace", className: "PortableObject" },
       EVENTS: { type: "queue_producer" },
@@ -128,7 +126,7 @@ test("portable fixture schema is strict and its digest covers the whole fixture"
   assert.deepEqual(cfProduct.worker.env, ocProduct.worker.env);
   assert.deepEqual(cfProduct.worker.exports, ocProduct.worker.exports);
   assert.equal(cfProduct.worker.workersDev, true);
-  const missingClass = await fixture(t, {
+  const missingClass = await fixture({
     bindings: { OBJECTS: { type: "do_namespace" } },
     cleanup: {
       cloudflare: ["worker", "do_namespace"],
@@ -136,14 +134,14 @@ test("portable fixture schema is strict and its digest covers the whole fixture"
     },
   });
   await assert.rejects(loadPortableFixtures(missingClass), /className/);
-  const unsupported = await fixture(t, {
+  const unsupported = await fixture({
     bindings: { KV: { type: "unsupported" } },
   });
   await assert.rejects(
     loadPortableFixtures(unsupported),
     /binding type is unsupported/,
   );
-  const unknown = await fixture(t, { unexpected: true });
+  const unknown = await fixture({ unexpected: true });
   await assert.rejects(loadPortableFixtures(unknown), /unsupported fields/);
 });
 
@@ -154,8 +152,8 @@ test("canonical JSON comparison recursively sorts object keys without reordering
   });
 });
 
-test("Worker Loader uses a native binding without provisioned resource identity or cleanup", async (t) => {
-  const root = await fixture(t, {
+test("Worker Loader uses a native binding without provisioned resource identity or cleanup", async () => {
+  const root = await fixture({
     bindings: { LOADER: { type: "worker_loader" } },
   });
   const [loaded] = await loadPortableFixtures(root);
@@ -174,7 +172,7 @@ test("Worker Loader uses a native binding without provisioned resource identity 
       /binding/,
     );
   }
-  const invalid = await fixture(t, {
+  const invalid = await fixture({
     bindings: { LOADER: { type: "worker_loader", id: "invented" } },
   });
   await assert.rejects(loadPortableFixtures(invalid), /unsupported fields/);
@@ -250,14 +248,14 @@ test("observation mismatches identify the first canonical JSON path", async () =
   }
 });
 
-test("Cloudflare refresh collects normalized responses, preserves unchanged recordings, and records provenance once", async (t) => {
+test("Cloudflare refresh collects normalized responses, preserves unchanged recordings, and records provenance once", async () => {
   const { refreshRecordings } = await import("./differential/runner.ts");
-  const root = await fixture(t);
+  const root = await fixture();
   await mkdir(join(root, "test/conformance"), { recursive: true });
   const baselinePath = join(root, "test/conformance/baseline.json");
   await writeFile(baselinePath, '{"schemaVersion":1}\n');
   const [loaded] = await loadPortableFixtures(root);
-  const unchangedRoot = await fixture(t, { id: "workers/portable/unchanged" });
+  const unchangedRoot = await fixture({ id: "workers/portable/unchanged" });
   const [unchanged] = await loadPortableFixtures(unchangedRoot);
   const unchangedPath = join(unchanged.root, "contract.json");
   const unchangedBytes = await readFile(unchangedPath, "utf8");

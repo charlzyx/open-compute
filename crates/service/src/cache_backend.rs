@@ -23,7 +23,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -585,13 +584,14 @@ async fn stage_framed_body(
         sha256: String::new(),
         size: 0,
     };
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(&staged.path).map_err(|_| {
-        PlatformError::new(ErrorCode::CacheUnavailable, "cache staging is unavailable")
-    })?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged.path)
+        .map_err(|_| {
+            PlatformError::new(ErrorCode::CacheUnavailable, "cache staging is unavailable")
+        })?;
     let mut file = tokio::fs::File::from_std(file);
     let mut prefix = Vec::new();
     let mut metadata_length = None;

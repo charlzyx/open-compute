@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{
@@ -115,7 +114,6 @@ impl BrowserCdp {
     }
 
     /// Own the parent ends of Chromium's private fd 3/4 NUL-delimited transport.
-    #[cfg(unix)]
     pub fn pipe(
         input: UnixStream,
         output: UnixStream,
@@ -123,21 +121,6 @@ impl BrowserCdp {
         queue: usize,
         deadline: Duration,
     ) -> Result<Self, PlatformError> {
-        Self::pipe_streams(input, output, max_message, queue, deadline)
-    }
-
-    /// Own the parent ends of Chromium's private NUL-delimited pipe transport.
-    pub fn pipe_streams<W, R>(
-        input: W,
-        output: R,
-        max_message: usize,
-        queue: usize,
-        deadline: Duration,
-    ) -> Result<Self, PlatformError>
-    where
-        W: AsyncWrite + Unpin + Send + 'static,
-        R: AsyncRead + Unpin + Send + 'static,
-    {
         if max_message == 0 || queue == 0 {
             return Err(unavailable());
         }
@@ -292,6 +275,6 @@ fn unavailable() -> PlatformError {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "cdp_tests.rs"]
 mod tests;

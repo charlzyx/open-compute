@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   gateEvidence,
   releaseTestReport,
@@ -37,7 +36,6 @@ test("release report requires one workspace coverage pass and all supported nati
     "package-gate-darwin-arm64",
     "package-gate-linux-arm64",
     "package-gate-linux-x64",
-    "package-gate-windows-x64",
   ]);
 });
 
@@ -46,9 +44,7 @@ test("release report publishes selected metrics and escaped case names; rejects 
     recursive: true,
   });
   const directory = await mkdtemp(
-    fileURLToPath(
-      new URL("../.temp/release-report-tests/run-", import.meta.url),
-    ),
+    new URL("../.temp/release-report-tests/run-", import.meta.url).pathname,
   );
   await createReleaseEvidence(directory, identity, digest);
   const gatePath = join(directory, "coverage-shard-1/report.json");
@@ -77,11 +73,7 @@ test("release report publishes selected metrics and escaped case names; rejects 
     );
   }
   const report = JSON.parse(rendered.json);
-  assert.equal(report.gates.length, 10);
-  assert.match(
-    rendered.html,
-    /Native release targets<\/small><strong>4<\/strong><small>macOS arm64 · Linux arm64 \/ x64 · Windows x64<\/small>/,
-  );
+  assert.equal(report.gates.length, 9);
   assert.deepEqual(
     report.gates
       .find((entry) => entry.label === "coverage-shard-1")

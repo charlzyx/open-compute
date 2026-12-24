@@ -24,7 +24,7 @@ async fn upgrade_preserves_stopped_instance_state() {
     let config = write_loadable_config(temp.path());
     registry
         .register(
-            &canonical_path(&config),
+            &config.canonicalize().unwrap(),
             ServiceScope::User,
             SystemTime::now(),
         )

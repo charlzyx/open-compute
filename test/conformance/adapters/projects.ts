@@ -67,7 +67,7 @@ function baseProject(
     accountId,
     worker: {
       name,
-      entrypoint: relative(fixture.root, fixture.source).replaceAll("\\", "/"),
+      entrypoint: relative(fixture.root, fixture.source),
       compatibilityDate: COMPATIBILITY_DATE,
       compatibilityFlags: [...COMPATIBILITY_FLAGS],
       workersDev,

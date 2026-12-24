@@ -1,5 +1,6 @@
 use super::{ADMIN_TOKEN, READ_ONLY_TOKEN, S3_ACCESS_KEY, S3_SECRET_KEY, TAIL_SECRET, TOKEN};
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 pub(super) struct Evidence {
@@ -28,13 +29,13 @@ impl Drop for Evidence {
         sanitize_failure_evidence(&path);
         let failed = path.parent().unwrap().join("failed");
         let _ = fs::create_dir_all(&failed);
-        let _ = open_compute_host::set_private_dir_permissions(&failed);
+        let _ = fs::set_permissions(&failed, fs::Permissions::from_mode(0o700));
         let _ = fs::rename(&path, failed.join(path.file_name().unwrap()));
     }
 }
 
 fn sanitize_failure_evidence(path: &Path) {
-    let _ = open_compute_host::set_private_dir_permissions(path);
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
@@ -50,7 +51,7 @@ fn sanitize_failure_evidence(path: &Path) {
         if !kind.is_file() {
             continue;
         }
-        let _ = open_compute_host::set_private_file_permissions(&child);
+        let _ = fs::set_permissions(&child, fs::Permissions::from_mode(0o600));
         let sensitive_file = matches!(
             child.file_name().and_then(|name| name.to_str()),
             Some(

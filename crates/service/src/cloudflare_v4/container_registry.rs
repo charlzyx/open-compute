@@ -177,11 +177,13 @@ async fn blob_request(
                 open_compute_core::wall_time_ms() + 900_000,
             )?;
             let path = upload_path(service, id)?;
-            let mut options = tokio::fs::OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let file = options.open(&path).await.map_err(|_| invalid())?;
+            let file = tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .await
+                .map_err(|_| invalid())?;
             file.sync_all().await.map_err(|_| invalid())?;
             return upload_reply(repository, id, 0, StatusCode::ACCEPTED);
         }
@@ -519,10 +521,10 @@ fn not_found() -> PlatformError {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "container_registry_tests.rs"]
 mod tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "container_registry_mount_tests.rs"]
 mod mount_tests;

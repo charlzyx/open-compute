@@ -1,9 +1,8 @@
 //! Subprocess CLI shape tests for `ocd`.
 
-mod common;
-
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
@@ -75,10 +74,13 @@ fn missing_and_relative_config_exit_codes_do_not_echo_secrets() {
     assert!(!err.contains("AKIA"));
     assert!(!String::from_utf8_lossy(&rel.stdout).contains("AKIA"));
 
-    let missing_path = std::env::temp_dir().join("open-compute-missing-config.toml");
     let missing = Command::new(bin)
-        .args(["config", "check", "--config"])
-        .arg(&missing_path)
+        .args([
+            "config",
+            "check",
+            "--config",
+            "/tmp/open-compute-missing-config.toml",
+        ])
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(3));
@@ -90,7 +92,9 @@ fn config_check_json_is_deterministic_and_secret_free() {
     let dir = TempDir::new().unwrap();
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
-    common::set_private_dir(&data);
+    let mut perms = fs::metadata(&data).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&data, perms).unwrap();
     let cfg = dir.path().join("config.toml");
     fs::write(
         &cfg,
@@ -98,8 +102,8 @@ fn config_check_json_is_deterministic_and_secret_free() {
             r#"
 [auth]
 [data]
-path = {data}
-master_key_file = {key}
+path = "{data}"
+master_key_file = "{key}"
 [storage]
 backend = "s3"
 endpoint = "http://127.0.0.1:9"
@@ -111,8 +115,8 @@ secret_access_key_env = "S3_SECRET_ACCESS_KEY"
 prefix = "system/"
 [runtime]
 "#,
-            data = common::toml_path(&data),
-            key = common::toml_path(&dir.path().join("master.key")),
+            data = data.display(),
+            key = dir.path().join("master.key").display(),
         ),
     )
     .unwrap();
@@ -178,22 +182,13 @@ fn config_check_rejects_non_regular_oversized_and_symlink_inputs() {
     large
         .set_len(open_compute_service::config_load::MAX_CONFIG_BYTES + 1)
         .unwrap();
-    #[cfg(unix)]
     std::os::unix::fs::symlink("large.toml", dir.path().join("link.toml")).unwrap();
-    #[cfg(windows)]
-    let has_symlink =
-        std::os::windows::fs::symlink_file("large.toml", dir.path().join("link.toml")).is_ok();
-    #[cfg(unix)]
-    let has_symlink = true;
 
-    let mut cases = vec![
+    for (config, diagnostic) in [
         ("directory.toml", "must be a regular file"),
         ("large.toml", "exceeds the conservative size limit"),
-    ];
-    if has_symlink {
-        cases.push(("link.toml", "must not be a symlink"));
-    }
-    for (config, diagnostic) in cases {
+        ("link.toml", "must not be a symlink"),
+    ] {
         let output = offline_command(&dir, env!("CARGO_BIN_EXE_ocd"))
             .args(["config", "check", "--config", config])
             .output()
@@ -254,11 +249,11 @@ fn offline_cli_dispatch_checks_purge_and_gateway_with_temporary_registry() {
     use open_compute_service::instance_registry::{InstanceRegistry, ServiceScope};
 
     let dir = TempDir::new().unwrap();
-    let root = common::canonicalize_local(dir.path()).unwrap();
+    let root = dir.path().canonicalize().unwrap();
     let config = root.join("compute.toml");
     let data = root.join("data");
     fs::create_dir(&data).unwrap();
-    common::set_private_dir(&data);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
     let sentinel = data.join("keep");
     fs::write(&sentinel, b"instance data").unwrap();
     let body = format!(
@@ -393,11 +388,10 @@ fn offline_target_list_and_show_do_not_require_token_access() {
 
     let registry_root = dir.path().join("registry/user");
     fs::create_dir_all(&registry_root).unwrap();
-    common::set_private_dir(&registry_root);
-    let token = common::canonicalize_local(dir.path())
-        .unwrap()
-        .join("deployer.token");
-    common::write_file_mode(&token, b"offline-fixture-token\n", 0o600);
+    fs::set_permissions(&registry_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = dir.path().canonicalize().unwrap().join("deployer.token");
+    fs::write(&token, b"offline-fixture-token\n").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
     let id = "01890f3c8b407cc0a000000000000001";
     let origin = "https://example.invalid";
     let added = cli()

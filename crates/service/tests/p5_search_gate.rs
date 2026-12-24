@@ -25,20 +25,20 @@ use open_compute_document_parser::{
     decode_output_frame, encode_input_frame, materialize_tessdata,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
-    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
+    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
+    verify_runtime_binary,
 };
 use open_compute_service::ai_search_config::AiSearchCreateInput;
 use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::document_parser_backend::DocumentParserBindingService;
-mod common;
-
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
 };
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
 use open_compute_service::{
-    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend_with_ai_search,
+    R2BindingService, SqliteKvBindingExecutor, bind_binding_backend,
+    serve_binding_backend_with_ai_search,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::ai_search::{
@@ -615,7 +615,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
-    let temporary = common::short_tempdir();
+    let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let storage = Arc::new(
         PlatformStorage::bootstrap(
             &storage_config(&temporary.path().join("data")),
@@ -655,12 +655,17 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         .await
         .unwrap();
 
-    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
-    let source_listener = listeners.source_listener;
-    let binding_listener = listeners.binding_listener;
-    let external_services = listeners.external_services;
-    #[cfg(windows)]
-    let mtls = listeners.mtls;
+    let source_listener =
+        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
+            .await
+            .unwrap();
+
+    let binding_listener =
+        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
+            .await
+            .unwrap();
+    let source_addr = source_listener.path().to_owned();
+    let binding_addr = binding_listener.path().to_owned();
     let version_pins = VersionPins::new();
     let resource_pins = ResourcePins::new();
     let r2_config = R2Config {
@@ -815,7 +820,6 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             runtime.version_output(),
         )
         .unwrap();
-    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -825,23 +829,12 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
-        external_services,
+        vec![
+            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
+            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
+            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
+        ],
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-    ));
-    #[cfg(windows)]
-    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
-        WorkerdSupervisorOptions {
-            runtime,
-            compiler,
-            config: runtime_config(),
-            clock: Arc::new(SystemClock),
-            jitter: Arc::new(OsJitter),
-            lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
-        },
-        external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
-        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();

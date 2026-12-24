@@ -104,7 +104,7 @@ shutdown_grace_ms = 100
         project.join("cloudflare.config.ts"),
     )
     .unwrap();
-    common::link_dir(&repo().join("node_modules"), &project.join("node_modules"));
+    std::os::unix::fs::symlink(repo().join("node_modules"), project.join("node_modules")).unwrap();
     cf(
         &project,
         &root.join("client-config"),

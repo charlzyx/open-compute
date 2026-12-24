@@ -1,7 +1,9 @@
 //! Exact cleanup for object bytes retained by a failed fresh-host restore.
 
 use open_compute_core::{ErrorCode, PlatformError, valid_restore_path};
-use open_compute_host::FileLock;
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
@@ -34,7 +36,7 @@ pub fn cleanup_restore_staging(
         return Err(cleanup_invalid());
     }
     let (parent, target_name) = validate_target_parent(target)?;
-    let _lock = acquire_restore_lock(&parent, &target_name)?;
+    let lock = acquire_restore_lock(&parent, &target_name)?;
     let staging = parent.join(format!(".{target_name}.restore-{staging_id}"));
     let receipt = parent.join(format!(".{target_name}.restore-failure-{staging_id}.json"));
     let (mut files, mut directories, bytes) =
@@ -52,6 +54,7 @@ pub fn cleanup_restore_staging(
         std::fs::remove_file(&receipt).map_err(|_| cleanup_invalid())?;
     }
     crate::fs::fsync_dir(&parent)?;
+    let _ = flock(&lock, FlockOperation::Unlock);
     Ok(RestoreStagingCleanup {
         schema_version: 1,
         staging_id: staging_id.to_owned(),
@@ -64,8 +67,8 @@ fn validate_optional_receipt(path: &Path) -> Result<bool, PlatformError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata)
             if metadata.file_type().is_file()
-                && !open_compute_host::is_reparse_point(&metadata)
-                && open_compute_host::path_link_count(path).is_ok_and(|count| count == 1) =>
+                && !metadata.file_type().is_symlink()
+                && metadata.nlink() == 1 =>
         {
             crate::fs::validate_owned_file(path).map_err(|_| cleanup_invalid())?;
             Ok(true)
@@ -120,16 +123,14 @@ fn validate_staging_tree(
             let entry = entry.map_err(|_| cleanup_invalid())?;
             let metadata =
                 std::fs::symlink_metadata(entry.path()).map_err(|_| cleanup_invalid())?;
-            if open_compute_host::is_reparse_point(&metadata) {
+            if metadata.file_type().is_symlink() {
                 return Err(cleanup_invalid());
             }
             if metadata.is_dir() {
                 crate::fs::validate_owned_dir(&entry.path()).map_err(|_| cleanup_invalid())?;
                 pending.push(entry.path());
             } else if metadata.is_file() {
-                let link_count = open_compute_host::path_link_count(&entry.path())
-                    .map_err(|_| cleanup_invalid())?;
-                if link_count != 1
+                if metadata.nlink() != 1
                     || files.len() >= max_files as usize
                     || metadata.len() > max_file_bytes
                 {
@@ -137,19 +138,12 @@ fn validate_staging_tree(
                 }
                 crate::fs::validate_owned_file(&entry.path()).map_err(|_| cleanup_invalid())?;
                 let path = entry.path();
-                let mut segments = Vec::new();
-                for component in path
+                let relative = path
                     .strip_prefix(staging)
-                    .map_err(|_| cleanup_invalid())?
-                    .components()
-                {
-                    let Component::Normal(segment) = component else {
-                        return Err(cleanup_invalid());
-                    };
-                    segments.push(segment.to_str().ok_or_else(cleanup_invalid)?);
-                }
-                let relative = segments.join("/");
-                if !valid_restore_path(&relative) {
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or_else(cleanup_invalid)?;
+                if !valid_restore_path(relative) {
                     return Err(cleanup_invalid());
                 }
                 total = total
@@ -174,7 +168,7 @@ fn validate_target_parent(target: &Path) -> Result<(PathBuf, String), PlatformEr
         return Err(cleanup_invalid());
     }
     let parent = target.parent().ok_or_else(cleanup_invalid)?;
-    let canonical_parent = crate::fs::canonicalize_local(parent).map_err(|_| cleanup_invalid())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|_| cleanup_invalid())?;
     if canonical_parent != parent {
         return Err(cleanup_invalid());
     }
@@ -188,19 +182,24 @@ fn validate_target_parent(target: &Path) -> Result<(PathBuf, String), PlatformEr
     Ok((canonical_parent, target_name))
 }
 
-fn acquire_restore_lock(parent: &Path, target_name: &str) -> Result<FileLock, PlatformError> {
+fn acquire_restore_lock(parent: &Path, target_name: &str) -> Result<File, PlatformError> {
     let path = parent.join(format!(".{target_name}.restore.lock"));
-    let lock_file = open_compute_host::open_regular_nofollow(&path, true, true, false)
-        .map_err(|_| cleanup_invalid())?;
-    crate::fs::validate_authority_fd(&lock_file)?;
-    open_compute_host::try_lock_exclusive(lock_file)
-        .map_err(|_| cleanup_invalid())?
-        .ok_or_else(|| {
-            PlatformError::new(
-                ErrorCode::DataDirInUse,
-                "restore target is owned by another offline command",
-            )
-        })
+    let lock = File::from(
+        rustix::fs::open(
+            &path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|_| cleanup_invalid())?,
+    );
+    crate::fs::validate_authority_fd(&lock)?;
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::DataDirInUse,
+            "restore target is owned by another offline command",
+        )
+    })?;
+    Ok(lock)
 }
 
 fn canonical_uuid_v7(value: &str) -> bool {
@@ -227,18 +226,23 @@ fn cleanup_invalid() -> PlatformError {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn cleanup_removes_only_one_exact_validated_restore_tree() {
         let temp = tempfile::tempdir().unwrap();
-        let parent = crate::fs::canonicalize_local(temp.path()).unwrap();
+        let parent = fs::canonicalize(temp.path()).unwrap();
         let target = parent.join("data");
         let id = Uuid::now_v7().hyphenated().to_string();
         let staging = parent.join(format!(".data.restore-{id}"));
         fs::create_dir(&staging).unwrap();
-        crate::fs::chmod(&staging, 0o700).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(staging.join("control.sqlite"), b"owned").unwrap();
-        crate::fs::chmod(&staging.join("control.sqlite"), 0o600).unwrap();
+        fs::set_permissions(
+            staging.join("control.sqlite"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         let unrelated = parent.join("unrelated");
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("keep"), b"preserved").unwrap();
@@ -254,13 +258,13 @@ mod tests {
     #[test]
     fn cleanup_refuses_symlinks_and_preserves_the_tree() {
         let temp = tempfile::tempdir().unwrap();
-        let parent = crate::fs::canonicalize_local(temp.path()).unwrap();
+        let parent = fs::canonicalize(temp.path()).unwrap();
         let target = parent.join("data");
         let id = Uuid::now_v7().hyphenated().to_string();
         let staging = parent.join(format!(".data.restore-{id}"));
         fs::create_dir(&staging).unwrap();
-        crate::fs::chmod(&staging, 0o700).unwrap();
-        crate::fs::create_dir_link_for_test(&parent, &staging.join("control.sqlite"));
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&parent, staging.join("control.sqlite")).unwrap();
         assert_eq!(
             cleanup_restore_staging(&target, &id, 10, 100, 100)
                 .unwrap_err()

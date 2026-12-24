@@ -16,13 +16,7 @@ fn packaged_lock_matches_formal_release_pin() {
     let expected: &[&str] = if compatibility {
         &["linux-x64"]
     } else {
-        &[
-            "darwin-arm64",
-            "darwin-x64",
-            "linux-arm64",
-            "linux-x64",
-            "windows-x64",
-        ]
+        &["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]
     };
     assert_eq!(
         lock.targets.keys().map(String::as_str).collect::<Vec<_>>(),

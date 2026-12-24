@@ -1,5 +1,4 @@
 use super::*;
-use std::path::PathBuf;
 
 pub(crate) struct WorkDir {
     path: PathBuf,
@@ -7,45 +6,30 @@ pub(crate) struct WorkDir {
 
 impl WorkDir {
     pub(crate) fn create(parent: &Path, prefix: &str) -> Result<Self, PlatformError> {
-        #[cfg(unix)]
-        {
-            let parent_fd = open_dir(parent)?;
-            let name = format!("{prefix}.{}", uuid::Uuid::now_v7());
-            mkdirat(&parent_fd, name.as_str(), Mode::RWXU).map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::ConfigCompileFailed,
-                    "failed to create compile workspace",
-                )
-            })?;
-            let child = openat(
-                &parent_fd,
-                name.as_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
+        let parent_fd = open_dir(parent)?;
+        let name = format!("{prefix}.{}", uuid::Uuid::now_v7());
+        mkdirat(&parent_fd, name.as_str(), Mode::RWXU).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ConfigCompileFailed,
+                "failed to create compile workspace",
             )
-            .map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::ConfigCompileFailed,
-                    "failed to create compile workspace",
-                )
-            })?;
-            fchmod(&child, Mode::RWXU).map_err(|_| path_invalid("failed to set permissions"))?;
-            Ok(Self {
-                path: parent.join(name),
-            })
-        }
-        #[cfg(windows)]
-        {
-            let _ = open_dir(parent)?;
-            let path = parent.join(format!("{prefix}.{}", uuid::Uuid::now_v7()));
-            open_compute_host::create_dir_private(&path).map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::ConfigCompileFailed,
-                    "failed to create compile workspace",
-                )
-            })?;
-            Ok(Self { path })
-        }
+        })?;
+        let child = openat(
+            &parent_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::ConfigCompileFailed,
+                "failed to create compile workspace",
+            )
+        })?;
+        fchmod(&child, Mode::RWXU).map_err(|_| path_invalid("failed to set permissions"))?;
+        Ok(Self {
+            path: parent.join(name),
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -55,7 +39,7 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -67,36 +51,22 @@ pub(crate) struct StagingDir {
 
 impl StagingDir {
     pub(crate) fn create(parent: &Path, prefix: &str) -> Result<Self, PlatformError> {
-        #[cfg(unix)]
-        {
-            let parent_fd = open_dir(parent)?;
-            let name = format!("{prefix}-{}", uuid::Uuid::now_v7());
-            mkdirat(&parent_fd, name.as_str(), Mode::RWXU)
-                .map_err(|_| path_invalid("failed to create release staging directory"))?;
-            let child = openat(
-                &parent_fd,
-                name.as_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
+        let parent_fd = open_dir(parent)?;
+        let name = format!("{prefix}-{}", uuid::Uuid::now_v7());
+        mkdirat(&parent_fd, name.as_str(), Mode::RWXU)
             .map_err(|_| path_invalid("failed to create release staging directory"))?;
-            fchmod(&child, Mode::RWXU).map_err(|_| path_invalid("failed to set permissions"))?;
-            Ok(Self {
-                path: parent.join(name),
-                persist: false,
-            })
-        }
-        #[cfg(windows)]
-        {
-            let _ = open_dir(parent)?;
-            let path = parent.join(format!("{prefix}-{}", uuid::Uuid::now_v7()));
-            open_compute_host::create_dir_private(&path)
-                .map_err(|_| path_invalid("failed to create release staging directory"))?;
-            Ok(Self {
-                path,
-                persist: false,
-            })
-        }
+        let child = openat(
+            &parent_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| path_invalid("failed to create release staging directory"))?;
+        fchmod(&child, Mode::RWXU).map_err(|_| path_invalid("failed to set permissions"))?;
+        Ok(Self {
+            path: parent.join(name),
+            persist: false,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -111,7 +81,7 @@ impl StagingDir {
 impl Drop for StagingDir {
     fn drop(&mut self) {
         if !self.persist {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }

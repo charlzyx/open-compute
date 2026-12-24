@@ -211,11 +211,12 @@ pub(crate) async fn restore_backup(
         .join(format!("{}.restore", uuid::Uuid::now_v7().hyphenated()));
     let stage_for_create = stage.clone();
     let mut file = tokio::task::spawn_blocking(move || {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        options.open(stage_for_create)
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(stage_for_create)
     })
     .await
     .map_err(|_| internal())?

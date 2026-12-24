@@ -9,7 +9,7 @@
 //! probe or suspicion from a superseded generation is dropped before it can affect the
 //! current child.
 
-use super::probe::probe_endpoint_path;
+use super::probe::probe_path;
 use super::*;
 
 /// Private liveness path served by the system gateway Worker.
@@ -69,11 +69,8 @@ impl RuntimeFailureEvidence {
 }
 
 /// One private liveness probe against the Running generation.
-pub(crate) async fn probe_live(
-    endpoint: &IngressEndpoint,
-    config: WatchdogConfig,
-) -> Result<(), PlatformError> {
-    probe_endpoint_path(endpoint, LIVE_PATH, config.probe_timeout).await
+pub(crate) async fn probe_live(socket: &Path, config: WatchdogConfig) -> Result<(), PlatformError> {
+    probe_path(socket, LIVE_PATH, config.probe_timeout).await
 }
 
 impl Actor {
@@ -167,7 +164,7 @@ impl Actor {
             // Single-flight per generation: concurrent suspicions merge into one probe.
             return;
         }
-        let Some(endpoint) = self.snap.ingress_endpoint.clone() else {
+        let Some(socket) = self.snap.ingress_socket.clone() else {
             return;
         };
         self.probe_flight = Some(startup_id);
@@ -177,7 +174,7 @@ impl Actor {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tokio::spawn(async move {
-            let healthy = probe_live(&endpoint, config).await.is_ok();
+            let healthy = probe_live(&socket, config).await.is_ok();
             let _ = tx.send(Command::FunctionalProbeResult {
                 startup_id,
                 healthy,

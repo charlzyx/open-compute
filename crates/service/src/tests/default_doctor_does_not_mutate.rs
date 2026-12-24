@@ -6,14 +6,9 @@ async fn default_doctor_does_not_mutate() {
     let path = write_config(dir.path(), "");
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&data).unwrap().permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(&data, perms).unwrap();
-    }
-    #[cfg(windows)]
-    open_compute_host::set_private_dir_permissions(&data).unwrap();
+    let mut perms = fs::metadata(&data).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&data, perms).unwrap();
     let before = snapshot(dir.path());
     let wal = data.join("control.sqlite-wal");
     let shm = data.join("control.sqlite-shm");

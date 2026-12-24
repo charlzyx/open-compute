@@ -1,6 +1,7 @@
 use super::*;
 use open_compute_core::SystemClock;
 use rusqlite::types::Value;
+use std::os::unix::fs::PermissionsExt as _;
 
 fn fixture() -> (tempfile::TempDir, ControlDb, InstanceId) {
     let temp = tempfile::tempdir().unwrap();
@@ -9,7 +10,7 @@ fn fixture() -> (tempfile::TempDir, ControlDb, InstanceId) {
     control.migrate(&SystemClock).unwrap();
     let path = temp.path().join("scheduler.sqlite");
     let mut legacy = Connection::open(&path).unwrap();
-    crate::fs::chmod(&path, 0o600).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     schema_migrations::migrate_to_for_test(&mut legacy, DatabaseKind::Scheduler, 3);
     legacy
         .execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")
@@ -301,9 +302,7 @@ fn legacy_snapshot_restore_keeps_scheduler_file_for_startup_import() {
     use sha2::{Digest as _, Sha256};
     let (temp, _, _) = fixture();
     let config = open_compute_core::DataConfig {
-        path: crate::fs::canonicalize_local(temp.path())
-            .unwrap()
-            .join("restored"),
+        path: std::fs::canonicalize(temp.path()).unwrap().join("restored"),
         master_key_file: temp.path().join("master.key"),
         master_key_env: None,
         sqlite_busy_timeout_ms: 100,
@@ -346,7 +345,7 @@ fn legacy_snapshot_restore_keeps_scheduler_file_for_startup_import() {
         let bytes = std::fs::read(source).unwrap();
         let destination = restore.destination_for(name).unwrap();
         std::fs::write(&destination, &bytes).unwrap();
-        crate::fs::chmod(&destination, 0o600).unwrap();
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600)).unwrap();
         files.push(SnapshotFileV1 {
             role,
             logical_id: id.into(),

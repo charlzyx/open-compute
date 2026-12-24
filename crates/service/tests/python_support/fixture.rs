@@ -263,7 +263,9 @@ impl Fixture {
                 RequestTarget::Worker(script),
             )
             .await;
-        let filesystem = (status != 200).then(|| open_compute_host::filesystem_space(&self.data));
+        let filesystem = (status != 200).then(|| {
+            rustix::fs::statvfs(&self.data).map(|stat| (stat.f_blocks, stat.f_bfree, stat.f_bavail))
+        });
         let failure = (status != 200).then(|| {
             let response = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             json!({

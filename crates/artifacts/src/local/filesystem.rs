@@ -1,43 +1,31 @@
 use super::*;
-use std::path::Path;
 
-pub(super) fn open_local_root(path: &Path, create: bool) -> Result<DirHandle, PlatformError> {
+pub(super) fn open_local_root(
+    path: &std::path::Path,
+    create: bool,
+) -> Result<OwnedFd, PlatformError> {
     if !path.is_absolute() {
         return Err(platform_integrity(BackendError::Corrupt));
     }
-    #[cfg(unix)]
-    {
-        if create && !path.exists() {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(path)
-                .map_err(|_| platform_unavailable())?;
-        }
-        let fd = open(
-            path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| platform_integrity(BackendError::Corrupt))?;
-        validate_dir(&fd).map_err(platform_integrity)?;
-        Ok(fd)
+    if create && !path.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|_| platform_unavailable())?;
     }
-    #[cfg(windows)]
-    {
-        open_compute_host::validate_host_path_syntax(path)
-            .map_err(|_| platform_integrity(BackendError::Corrupt))?;
-        if create && !path.exists() {
-            open_compute_host::create_dir_private(path).map_err(|_| platform_unavailable())?;
-        }
-        let anchor = open_anchor(path).map_err(platform_integrity)?;
-        validate_dir(&anchor).map_err(platform_integrity)?;
-        Ok(anchor)
-    }
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| platform_integrity(BackendError::Corrupt))?;
+    validate_dir(&fd).map_err(platform_integrity)?;
+    Ok(fd)
 }
 
 pub(super) fn load_or_initialize_marker(
-    root: &DirHandle,
+    root: &OwnedFd,
     config: &LocalObjectStorageConfig,
     instance_id: InstanceId,
 ) -> Result<FormatMarker, PlatformError> {
@@ -73,7 +61,7 @@ pub(super) fn load_or_initialize_marker(
                 r2_prefix: config.r2_prefix.clone(),
             };
             write_json_create(root, FORMAT_FILE, &marker).map_err(platform_integrity)?;
-            sync_dir_handle(root).map_err(|_| platform_unavailable())?;
+            fsync(root.as_fd()).map_err(|_| platform_unavailable())?;
             Ok(marker)
         }
         Err(error) => Err(platform_integrity(error)),
@@ -95,7 +83,7 @@ pub(super) fn authority_sha256(marker: &FormatMarker) -> [u8; 32] {
     digest.finalize().into()
 }
 
-pub(super) fn validate_root_entries(root: &DirHandle) -> Result<(), BackendError> {
+pub(super) fn validate_root_entries(root: &OwnedFd) -> Result<(), BackendError> {
     let mut names = dir_names(root)?;
     names.sort();
     let expected = [LOCK_FILE, FORMAT_FILE, MULTIPART_DIR, OBJECTS_DIR];
@@ -111,7 +99,7 @@ pub(super) fn validate_root_entries(root: &DirHandle) -> Result<(), BackendError
 }
 
 pub(super) fn scan_objects(
-    directory: &DirHandle,
+    directory: &OwnedFd,
     segments: &[String],
     output: &mut Vec<ListedObject>,
     budget: &mut ScanBudget,
@@ -130,10 +118,10 @@ pub(super) fn scan_objects(
                 return Err(BackendError::Corrupt);
             }
             let key = ObjectKey::new(segments.join("/"))?;
-            let mut file = open_regular(directory, OBJECT_FILE)?;
-            let size = regular_size(&file)?;
-            budget.charge(size.min(HEADER_BYTES as u64))?;
-            let metadata = read_header_from_file(&mut file, &key)?.metadata;
+            let fd = open_regular(directory, OBJECT_FILE)?;
+            let stat = fstat(&fd).map_err(|_| BackendError::Unavailable)?;
+            budget.charge((stat.st_size as u64).min(HEADER_BYTES as u64))?;
+            let metadata = read_header_from_file(&mut File::from(fd), &key)?.metadata;
             output.push(ListedObject { key, metadata });
             continue;
         }
@@ -148,7 +136,7 @@ pub(super) fn scan_objects(
 }
 
 pub(super) fn remove_object_partials(
-    directory: &DirHandle,
+    directory: &OwnedFd,
     budget: &mut ScanBudget,
     cutoff_ms: i64,
 ) -> Result<(), BackendError> {
@@ -163,29 +151,29 @@ pub(super) fn remove_object_partials(
         } else if name_str == OBJECT_FILE {
             let fd = open_regular(directory, name_str)?;
             validate_regular(&fd, None)?;
-            let size = regular_size(&fd)?;
-            budget.charge(size.min(HEADER_BYTES as u64))?;
+            let stat = fstat(&fd).map_err(|_| BackendError::Unavailable)?;
+            budget.charge((stat.st_size as u64).min(HEADER_BYTES as u64))?;
         } else {
             let child = open_child_dir(directory, &name)?;
             remove_object_partials(&child, budget, cutoff_ms)?;
         }
     }
-    sync_dir_handle(directory)
+    fsync(directory.as_fd()).map_err(|_| BackendError::Unavailable)
 }
 
 pub(super) fn remove_stale_partial(
-    directory: &DirHandle,
+    directory: &OwnedFd,
     name: &str,
     cutoff_ms: i64,
     budget: &mut ScanBudget,
 ) -> Result<(), BackendError> {
     let fd = open_regular(directory, name)?;
-    let size = regular_size(&fd)?;
-    budget.charge(size.min(HEADER_BYTES as u64))?;
-    let modified_ms = regular_modified_ms(&fd)?;
-    drop(fd);
+    let stat = fstat(&fd).map_err(|_| BackendError::Unavailable)?;
+    budget.charge((stat.st_size as u64).min(HEADER_BYTES as u64))?;
+    let modified_ms =
+        i128::from(stat.st_mtime) * 1_000 + i128::from(stat.st_mtime_nsec) / 1_000_000;
     if modified_ms <= i128::from(cutoff_ms) {
-        unlink_file(directory, name)?;
+        unlinkat(directory, name, AtFlags::empty()).map_err(|_| BackendError::Unavailable)?;
     }
     Ok(())
 }

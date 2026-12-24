@@ -1,5 +1,6 @@
 // Explicit build input acquisition; never shipped or invoked by ocd.
 import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { prepareCaddy } from "./caddy-archive.ts";
 import { absoluteDestination, sourceArguments } from "./workerd-archive.ts";
 
@@ -10,7 +11,7 @@ let complete = false;
 try {
   const result = await prepareCaddy(destination, input.archive, input.download);
   complete = true;
-  console.log(`OPEN_COMPUTE_BUILD_CADDY=${result.binary}`);
+  console.log(`OPEN_COMPUTE_BUILD_CADDY=${join(destination, "caddy")}`);
   console.log(`OPEN_COMPUTE_CADDY_RELEASE=${result.release}`);
 } finally {
   if (!complete) await rm(destination, { recursive: true, force: true });

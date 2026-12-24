@@ -3,9 +3,9 @@
 use crate::D1ApiState;
 use crate::ai_search_backend::AiSearchBindingService;
 use crate::asset_backend::AssetBindingService;
-#[cfg(unix)]
-use crate::binding_backend::bind_binding_backend;
-use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pins;
+use crate::binding_backend::{
+    bind_binding_backend, serve_binding_backend_with_ai_search_and_snapshot_pins,
+};
 use crate::cache_backend::CacheBindingService;
 use crate::cache_images_http::CacheImagesApiState;
 use crate::capabilities::{platform_capabilities, platform_release_metadata};
@@ -28,16 +28,12 @@ use crate::metrics::{
 };
 use crate::object_storage::connect_object_backend;
 use crate::observability::ObservabilityService;
-#[cfg(unix)]
-use crate::observability_backend::bind_observability_backend;
-use crate::observability_backend::serve_observability_backend;
+use crate::observability_backend::{bind_observability_backend, serve_observability_backend};
 use crate::queue_api::QueueApiState;
 use crate::r2_api::R2ApiState;
 use crate::r2_backend::R2BindingService;
 use crate::r2_maintenance::R2Maintenance;
-#[cfg(unix)]
-use crate::runtime_bridge::bind_runtime_source;
-use crate::runtime_bridge::{WorkerdTransport, serve_runtime_source};
+use crate::runtime_bridge::{WorkerdTransport, bind_runtime_source, serve_runtime_source};
 use crate::runtime_generation::RuntimeGenerationResources;
 use crate::scheduler::SchedulerService;
 use crate::search_api::SearchApiState;
@@ -77,7 +73,6 @@ pub(crate) use daemon_lock::DaemonLock;
 mod execution;
 mod gateway;
 mod maintenance;
-pub(crate) mod portable;
 mod startup;
 mod wait;
 pub(crate) use cache_clean::clean_global_cache;
@@ -91,7 +86,6 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, mpsc, watch};
 pub(crate) use wait::join_listener;
@@ -151,10 +145,7 @@ struct RunInner {
     shared_package: Option<open_compute_runtime::RuntimePackage>,
     artifact_requests: Option<Arc<Semaphore>>,
     scope: Option<ServiceScope>,
-    runtime_sockets_dir: Option<std::path::PathBuf>,
-    expected_instance_id: Option<InstanceId>,
     shutdown: Option<watch::Receiver<bool>>,
-    external_shutdown: Option<watch::Receiver<bool>>,
     daemon_api: Option<daemon_control::DaemonApi>,
     dashboard_auth: Option<Arc<crate::dashboard_auth::DashboardAuth>>,
     shared_routes: Option<http::SharedRoutes>,
@@ -170,6 +161,7 @@ struct RunInner {
     stages: Arc<Mutex<Vec<&'static str>>>,
     #[cfg(any(test, feature = "test-support"))]
     last_public_addr: Arc<Mutex<Option<SocketAddr>>>,
+    #[cfg(any(test, feature = "test-support"))]
     stop_on_instance_error: bool,
     instance_registry: Option<InstanceRegistry>,
 }
@@ -185,27 +177,10 @@ impl RunInner {
     }
 }
 
-/// Run the selected OCD scope until SIGINT/SIGTERM (Unix) or Ctrl-C (Windows).
+/// Run the selected OCD scope until SIGINT/SIGTERM.
 pub async fn run_platform(
     scope: ServiceScope,
     registry: InstanceRegistry,
-) -> Result<(), PlatformError> {
-    run_platform_inner(scope, registry, None).await
-}
-
-/// Run the selected OCD scope until `external_shutdown` fires or an OS stop signal arrives.
-pub async fn run_platform_with_shutdown(
-    scope: ServiceScope,
-    registry: InstanceRegistry,
-    external_shutdown: watch::Receiver<bool>,
-) -> Result<(), PlatformError> {
-    run_platform_inner(scope, registry, Some(external_shutdown)).await
-}
-
-async fn run_platform_inner(
-    scope: ServiceScope,
-    registry: InstanceRegistry,
-    external_shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<(), PlatformError> {
     validate_runtime_user()?;
     let _daemon_lock = DaemonLock::acquire(registry.root_for(scope))?;
@@ -220,7 +195,12 @@ async fn run_platform_inner(
     let loaded_instances = records
         .iter()
         .filter(|record| record.autostart)
-        .map(|record| crate::config_load::load_absolute_platform_config(record.config_path()))
+        .map(|record| {
+            crate::config_load::load_platform_config_from(
+                record.config_path(),
+                std::path::Path::new("/"),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let root = registry.root_for(scope).to_path_buf();
     let cache_dir = root.join("cache");
@@ -255,7 +235,6 @@ async fn run_platform_inner(
         daemon_metrics,
         shared_package: Some(shared_package),
         scope: Some(scope),
-        external_shutdown,
         instance_registry: Some(registry),
         ..RunInner::default()
     };
@@ -263,7 +242,6 @@ async fn run_platform_inner(
 }
 
 fn validate_runtime_user() -> Result<(), PlatformError> {
-    #[cfg(unix)]
     if rustix::process::getuid().as_raw() == 0 {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
@@ -439,7 +417,10 @@ async fn run_until_signal(
             .await
         });
     }
+    #[cfg(any(test, feature = "test-support"))]
     let stop_on_instance_error = opts.stop_on_instance_error;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let stop_on_instance_error = false;
     let mut instances = tokio::task::JoinSet::new();
     let mut active = HashMap::<InstanceId, watch::Sender<bool>>::new();
     let mut instance_shutdowns = Vec::new();
@@ -463,48 +444,22 @@ async fn run_until_signal(
             daemon_api.as_ref(),
         )?;
     }
-    let mut external_shutdown = opts.external_shutdown.take();
-    #[cfg(unix)]
     let mut sigterm = signal(SignalKind::terminate()).ok();
-    #[cfg(unix)]
     let mut sigint = signal(SignalKind::interrupt()).ok();
-    #[cfg(windows)]
-    let ctrl_c = tokio::signal::ctrl_c();
-    #[cfg(windows)]
-    tokio::pin!(ctrl_c);
     let mut result = Ok(());
     loop {
         tokio::select! {
             _ = async {
-                match external_shutdown.as_mut() {
-                    Some(rx) => {
-                        if *rx.borrow() {
-                            return;
-                        }
-                        let _ = rx.changed().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => break,
-            _ = async {
-                #[cfg(unix)]
                 match sigterm.as_mut() {
                     Some(signal) => { signal.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
-                #[cfg(windows)]
-                {
-                    let _ = ctrl_c.as_mut().await;
-                }
             } => break,
             _ = async {
-                #[cfg(unix)]
                 match sigint.as_mut() {
                     Some(signal) => { signal.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
-                #[cfg(not(unix))]
-                std::future::pending::<()>().await;
             } => break,
             listener = listeners.join_next() => {
                 result = Err(listener.map_or_else(
@@ -520,10 +475,6 @@ async fn run_until_signal(
                 }
             } => {
                 if let Some(command) = command {
-                    if matches!(command.request, daemon_control::ControlRequest::ShutdownDaemon) {
-                        let _ = command.reply.send(Ok(None));
-                        break;
-                    }
                     let response = match (&command.request, daemon_api.as_ref()) {
                         (daemon_control::ControlRequest::CleanGlobalCache { dry_run }, Some(api)) => {
                             plan.as_ref()

@@ -13,10 +13,7 @@ import os
 from pathlib import Path
 import platform
 import re
-try:
-    import resource
-except ImportError:
-    resource = None
+import resource
 import shutil
 import subprocess
 import sys
@@ -32,101 +29,12 @@ from gate_cases import (
     SERVICE_PROCESS_CASES,
     SERVICE_PROCESS_TARGET,
     TIMING,
-    target_once,
-    target_timing,
     validate_registry,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 CI_PROGRESS_LOCK = threading.RLock()
-_ORIGINAL_SUBPROCESS_RUN = subprocess.run
-_CHILD_CPU_LOCK = threading.Lock()
-_CHILD_CPU_SECONDS = 0.0
-
-
-def _record_child_cpu_seconds(seconds):
-    global _CHILD_CPU_SECONDS
-    with _CHILD_CPU_LOCK:
-        _CHILD_CPU_SECONDS += seconds
-
-
-def _windows_process_cpu_seconds(handle):
-    import ctypes
-    from ctypes import wintypes
-
-    get_process_times = ctypes.windll.kernel32.GetProcessTimes
-    get_process_times.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-        ctypes.POINTER(wintypes.FILETIME),
-    ]
-    get_process_times.restype = wintypes.BOOL
-    creation = wintypes.FILETIME()
-    exit_time = wintypes.FILETIME()
-    kernel = wintypes.FILETIME()
-    user = wintypes.FILETIME()
-    if not get_process_times(
-        wintypes.HANDLE(int(handle)),
-        ctypes.byref(creation),
-        ctypes.byref(exit_time),
-        ctypes.byref(kernel),
-        ctypes.byref(user),
-    ):
-        return 0.0
-    to_100ns = lambda ft: (ft.dwHighDateTime << 32) | ft.dwLowDateTime
-    return (to_100ns(kernel) + to_100ns(user)) / 10_000_000.0
-
-
-def child_cpu_seconds():
-    if resource is not None:
-        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        return usage.ru_utime + usage.ru_stime
-    with _CHILD_CPU_LOCK:
-        return _CHILD_CPU_SECONDS
-
-
-def run_subprocess(command, *, cwd=None, env=None, stdout=None, stderr=None, text=None, timeout=None):
-    kwargs = {'cwd': cwd, 'env': env, 'stdout': stdout, 'stderr': stderr, 'timeout': timeout}
-    if text is not None:
-        kwargs['text'] = text
-    if resource is not None or sys.platform != 'win32' or subprocess.run is not _ORIGINAL_SUBPROCESS_RUN:
-        return subprocess.run(command, **kwargs)
-    with subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
-                          text=bool(text)) as process:
-        try:
-            out, err = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            raise
-        finally:
-            _record_child_cpu_seconds(_windows_process_cpu_seconds(process._handle))
-        return subprocess.CompletedProcess(command, process.returncode, out, err)
-
-
-def _is_workspace_package_id(package_id):
-    if package_id.startswith(f'path+file://{ROOT}/crates/'):
-        return True
-    if sys.platform == 'win32':
-        return package_id.lower().startswith(f'path+{ROOT.as_uri().lower()}/crates/')
-    return False
-
-
-def _available_bytes(path):
-    if hasattr(os, 'statvfs'):
-        filesystem = os.statvfs(path)
-        return filesystem.f_bavail * filesystem.f_frsize
-    return shutil.disk_usage(path).free
-
-
-def _allocated_bytes(path):
-    stat_result = path.stat()
-    if hasattr(stat_result, 'st_blocks'):
-        return stat_result.st_blocks * 512
-    return stat_result.st_size
 Target = namedtuple('Target', 'package_id name kind cwd exclusive cases', defaults=[None])
 TypedTarget = namedtuple(
     'TypedTarget',
@@ -319,8 +227,6 @@ COVERAGE_SHARDS = (
         'browser',
         'contract',
         'crash-recovery',
-        'open-compute-host.lib.open_compute_host',
-        'open-compute-win32-ipc.lib.open_compute_win32_ipc',
         'open-compute-search.lib.open_compute_search',
         'open-compute-service.test.p5_snapshot_restore',
         'open-compute-workers.lib.open_compute_workers',
@@ -423,8 +329,8 @@ def rounds_from_env():
 def round_plan(targets, rounds):
     """A full first pass owns coverage; later fresh processes own timing samples."""
     result = [targets]
-    timing = {name: target._replace(cases=tuple(sorted(target_timing(name))))
-              for name, target in targets.items() if target_timing(name)}
+    timing = {name: target._replace(cases=tuple(sorted(TIMING[name])))
+              for name, target in targets.items() if TIMING.get(name)}
     if rounds == 3 and timing:
         result.extend([timing, timing])
     return result
@@ -465,7 +371,7 @@ def verify_case_inventory(targets, prepared, workspace=False):
         for item in prepared
     }
     for name in targets.keys() & TARGETS.keys():
-        expected = set(target_once(name)) | set(target_timing(name))
+        expected = set(ONCE.get(name, ())) | set(TIMING.get(name, ()))
         actual = set(inventories[name])
         if expected != actual:
             raise ValueError(f'{name}: case registry mismatch; missing={sorted(expected - actual)}; '
@@ -521,7 +427,7 @@ def resolve_targets(selected, workspace):
                 resolved = Target(
                     package['id'], target['name'], kind,
                     str(Path(package['manifest_path']).parent), exclusive,
-                    tuple(sorted(target_once(label) + target_timing(label)))
+                    tuple(sorted(ONCE.get(label, ()) + TIMING.get(label, ())))
                     if label in CARGO_TARGETS else None,
                 )
                 if workspace and label in CASE_PARTS:
@@ -682,8 +588,7 @@ def verify_inputs(*, probe_version=True):
     lock_path = ROOT / 'packages/runtime/workerd.lock.json'
     pin = json.loads(lock_path.read_text())
     arch = {'aarch64': 'arm64', 'arm64': 'arm64', 'x86_64': 'x64', 'AMD64': 'x64'}.get(platform.machine())
-    os_name = 'windows' if sys.platform == 'win32' else sys.platform
-    target = f'{os_name}-{arch}'
+    target = f'{sys.platform}-{arch}'
     entry = pin['targets'].get(target)
     if entry is None:
         raise ValueError(f'formal pin does not support {target}')
@@ -792,7 +697,7 @@ def container_inputs_identity():
 
 def verify_selected_inputs(targets, *, probe_version=True):
     """L0 typed checks need only frozen manifests; Cargo product Gates need runtime inputs."""
-    if sys.platform != 'win32' and 'daemon' in targets and not (shutil.which('/usr/sbin/lsof') or shutil.which('lsof')):
+    if 'daemon' in targets and not (shutil.which('/usr/sbin/lsof') or shutil.which('lsof')):
         raise ValueError('daemon requires lsof; install the process Gate tool before running')
     if (any(not isinstance(target, TypedTarget) for target in targets.values())
             or 'ai-provider-qualification' in targets):
@@ -846,7 +751,7 @@ def build_targets(targets, directory, workspace, *, coverage_targets=None):
             command += ['--test', target]
     start = time.monotonic()
     with (directory / 'build.stderr.log').open('x') as errors:
-        result = run_subprocess(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=errors, text=True)
+        result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=errors, text=True)
     coverage_executables = []
     with (directory / 'build.jsonl').open('x') as output:
         output.write(result.stdout)
@@ -857,7 +762,7 @@ def build_targets(targets, directory, workspace, *, coverage_targets=None):
     for line in result.stdout.splitlines():
         item = json.loads(line)
         if (item.get('reason') == 'compiler-artifact' and item.get('executable')
-                and _is_workspace_package_id(item.get('package_id', ''))):
+                and item.get('package_id', '').startswith(f'path+file://{ROOT}/crates/')):
             coverage_executables.append(Path(item['executable']))
         if item.get('reason') == 'compiler-artifact' and item.get('executable') and item['profile']['test']:
             # `cargo test --all-targets` still emits ordinary binaries in the test
@@ -892,9 +797,10 @@ def build_targets(targets, directory, workspace, *, coverage_targets=None):
               f'{sum(path.stat().st_size for path in executables)} bytes', flush=True)
         for index, executable in enumerate(executables):
             destination = object_dir / f'{index:03d}-{executable.name}'
+            filesystem = os.statvfs(object_dir)
             print(f'Coverage object {index + 1}/{len(executables)}: '
                   f'bytes={executable.stat().st_size} '
-                  f'available={_available_bytes(object_dir)}', flush=True)
+                  f'available={filesystem.f_bavail * filesystem.f_frsize}', flush=True)
             # Filesystem clones preserve bytes when Cargo replaces its cache
             # without allocating another full object set for each run.
             if sys.platform == 'linux':
@@ -909,18 +815,14 @@ def build_targets(targets, directory, workspace, *, coverage_targets=None):
                     shutil.copy2(executable, destination)
             else:
                 shutil.copy2(executable, destination)
+            filesystem = os.statvfs(object_dir)
             print(f'Preserved coverage object {index + 1}/{len(executables)}: '
-                  f'allocated={_allocated_bytes(destination)} '
-                  f'available={_available_bytes(object_dir)}', flush=True)
-        if hasattr(os, 'statvfs'):
-            filesystem = os.statvfs(ROOT)
-            print('Coverage filesystem (blocks, free, available, block bytes): '
-                  f'{filesystem.f_blocks}, {filesystem.f_bfree}, '
-                  f'{filesystem.f_bavail}, {filesystem.f_frsize}', flush=True)
-        else:
-            usage = shutil.disk_usage(ROOT)
-            print('Coverage filesystem (total, used, free bytes): '
-                  f'{usage.total}, {usage.used}, {usage.free}', flush=True)
+                  f'allocated={destination.stat().st_blocks * 512} '
+                  f'available={filesystem.f_bavail * filesystem.f_frsize}', flush=True)
+        filesystem = os.statvfs(ROOT)
+        print('Coverage filesystem (blocks, free, available, block bytes): '
+              f'{filesystem.f_blocks}, {filesystem.f_bfree}, '
+              f'{filesystem.f_bavail}, {filesystem.f_frsize}', flush=True)
     return artifacts, {'invocations': 1, 'seconds': time.monotonic() - start,
                        'executables': {name: digest(Path(artifacts[name])) for name in cargo_targets},
                        'typed_targets': typed_inputs}
@@ -947,11 +849,6 @@ def execute_target(name, executable, directory, target, *, list_only=False):
     temporary = Path(tempfile.mkdtemp(prefix='oc-gate-')).resolve()
     if isinstance(target, TypedTarget):
         env = {key: os.environ[key] for key in target.env_allowlist if key in os.environ}
-        if sys.platform == 'win32':
-            for key in ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT',
-                        'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA'):
-                if key in os.environ:
-                    env[key] = os.environ[key]
         env.update(TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
     else:
         env = dict(os.environ, TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
@@ -980,7 +877,7 @@ def execute_target(name, executable, directory, target, *, list_only=False):
                 if not list_only and target.cases:
                     arguments += ['--exact', *target.cases]
             ci_progress(name, 'prepare' if list_only else 'test', 'START')
-            process = run_subprocess([executable, *arguments], cwd=cwd, env=env,
+            process = subprocess.run([executable, *arguments], cwd=cwd, env=env,
                                      stdout=output, stderr=errors,
                                      timeout=600 if list_only else target.timeout
                                      if isinstance(target, TypedTarget) else None)
@@ -993,7 +890,7 @@ def execute_target(name, executable, directory, target, *, list_only=False):
             try:
                 temporary.rename(destination)
             except OSError as error:
-                if error.errno != errno.EXDEV and getattr(error, 'winerror', None) != 17:
+                if error.errno != errno.EXDEV:
                     raise
                 # Keep original failure metadata on its filesystem; copy only for the report.
                 shutil.copytree(temporary, destination, symlinks=True)
@@ -1263,7 +1160,7 @@ def main():
         'coverage_rustflags': os.environ.get('__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS', '').split('\x1f'),
         'results': [], 'status': 'failed'}
     start = time.monotonic()
-    cpu_start = child_cpu_seconds()
+    cpu_start = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
         ci_progress('workspace', 'compile', 'START')
         try:
@@ -1303,7 +1200,8 @@ def main():
         print(report['error'], file=sys.stderr, flush=True)
     finally:
         report['seconds'] = time.monotonic() - start
-        report['child_cpu_seconds'] = child_cpu_seconds() - cpu_start
+        cpu_end = resource.getrusage(resource.RUSAGE_CHILDREN)
+        report['child_cpu_seconds'] = cpu_end.ru_utime + cpu_end.ru_stime - cpu_start.ru_utime - cpu_start.ru_stime
         report['test_processes_executed'] = sum(len(r['targets']) for r in report['results'])
         report['test_cases_passed'] = sum(result.get('cases_passed', 0)
                                           for r in report['results'] for result in r['targets'])
@@ -1321,10 +1219,7 @@ def main():
                     raise RuntimeError(f'refusing to overwrite retained evidence: {destination}')
                 directory.rename(destination)
                 # Keep report paths accurate after retaining the failed run.
-                report = json.loads(json.dumps(report).replace(
-                    json.dumps(str(directory))[1:-1],
-                    json.dumps(str(destination))[1:-1],
-                ))
+                report = json.loads(json.dumps(report).replace(str(directory), str(destination)))
                 directory = destination
             except OSError as error:
                 report['retention_error'] = str(error)

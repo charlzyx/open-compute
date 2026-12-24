@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "sourceDigest": "bb9faf3b91a015450d247aa4722b8b030f272f6afe94f640289372f7c754180b",
+  "sourceDigest": "d9f72834d8533b9049a156569eab561ab2b8aad2cf35b3afdf097d2feabfd9a0",
   "sourceDigestScope": "tracked production, test, toolchain, manifest, and embedded runbook inputs; excludes rule files, .agents/**, .claude/**, other docs, generated Python caches, and test/conformance/baseline.json",
-  "workerdLockSha256": "32abfdc1b63069e37c0edab42837d1ff4c3fba02011e65b5f4adde8dce62ac74",
+  "workerdLockSha256": "f9deb5f10814217311b36d174499c66fe2001b643c524aaa0bde0fab91915552",
   "workerd": {
     "release": "v1.20261201.1-open-compute-r27.976935249",
     "revision": "976935249a14daf08ef8bcc846695ae215611c12",

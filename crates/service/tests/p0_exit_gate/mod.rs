@@ -5,10 +5,6 @@
 //! proven together rather than inferred from independent product Gates.
 
 #![cfg(feature = "test-support")]
-#![allow(
-    clippy::duplicate_mod,
-    reason = "p0_exit_support also loads ../common/mod.rs so sibling gates stay standalone"
-)]
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -36,6 +32,7 @@ use open_compute_workers::{BundleLimits, ResourcePins, RuntimeValidator, Version
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

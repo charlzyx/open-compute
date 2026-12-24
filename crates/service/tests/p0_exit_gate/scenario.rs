@@ -379,11 +379,10 @@ pub(super) async fn p0_real_combined_exit_matrix_inner() {
 
     drop(router);
     stack.stop().await;
-    drop(scheduler_store);
     drop(storage);
     let recovery_key = temp.path().join("p1-recovery-master.key");
     fs::copy(data_root.join("keys/master.key"), &recovery_key).unwrap();
-    open_compute_host::set_private_file_permissions(&recovery_key).unwrap();
+    fs::set_permissions(&recovery_key, fs::Permissions::from_mode(0o600)).unwrap();
     let source_platform_config = write_platform_config(&PlatformConfigInput {
         temp: &temp,
         name: "p1-source",
@@ -404,7 +403,7 @@ pub(super) async fn p0_real_combined_exit_matrix_inner() {
     let retired_source = temp.path().join("p1-source-unavailable");
     fs::rename(&data_root, &retired_source).unwrap();
 
-    let restored_root = common::canonicalize_local(temp.path())
+    let restored_root = fs::canonicalize(temp.path())
         .unwrap()
         .join("p1-restored-data");
     let restore_platform_config = write_platform_config(&PlatformConfigInput {
@@ -563,7 +562,6 @@ pub(super) async fn p0_real_combined_exit_matrix_inner() {
     }
     drop(router);
     stack.stop().await;
-    drop(scheduler_store);
     drop(storage);
     let attestation =
         backup_attest_restore_smoke(&restored_loaded, &full_snapshot.snapshot_id, true)

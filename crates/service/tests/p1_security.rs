@@ -1,7 +1,5 @@
 //! P1 security parser/path and release-artifact hygiene Gate.
 
-mod common;
-
 use open_compute_core::config::{DataConfig, MetricsConfig};
 use open_compute_core::{
     BindingKind, ErrorCode, InstanceId, PlatformStatus, RequestId, ResourceId, SystemClock,
@@ -144,7 +142,7 @@ fn ready_version(
 #[test]
 fn p1_two_instance_resource_and_version_matrix_has_no_existence_or_metric_oracle() {
     let temp = TempDir::new().expect("temp");
-    let root = common::canonicalize_local(temp.path()).expect("canonical temp");
+    let root = fs::canonicalize(temp.path()).expect("canonical temp");
     let stores = ["a", "b"].map(|name| {
         let path = root.join(name);
         PlatformStorage::bootstrap(

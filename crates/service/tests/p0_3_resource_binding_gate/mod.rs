@@ -4,9 +4,6 @@
 
 #![cfg(feature = "test-support")]
 
-#[path = "../common/mod.rs"]
-mod common;
-
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use open_compute_artifacts::{
@@ -19,14 +16,16 @@ use open_compute_core::{
     PlatformError, Redactor, RequestId, ResourceAvailability, ResourceId, ResourceState,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
-    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
+    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
+    verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
+    DispatchTarget, LoaderOutcome, WorkerdTransport, bind_runtime_source, serve_runtime_source,
 };
 use open_compute_service::{
-    KvBindingExecutor, KvCommand, KvCommandResult, KvStreamPart, serve_binding_backend,
+    KvBindingExecutor, KvCommand, KvCommandResult, KvStreamPart, bind_binding_backend,
+    serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::bindings::{AuthorizedBinding, BindingRepository};
@@ -378,44 +377,8 @@ async fn dispatch(
     }
 }
 
-enum BackendEndpoint {
-    #[cfg(unix)]
-    Unix(PathBuf),
-    #[cfg(windows)]
-    Mtls {
-        addr: std::net::SocketAddr,
-        client_config: Arc<rustls::ClientConfig>,
-    },
-}
-
-#[cfg(windows)]
-fn callback_client_config(
-    mtls: &open_compute_runtime::mtls::GenerationMtls,
-) -> Arc<rustls::ClientConfig> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(mtls.callback_server_ca_pem().as_bytes()) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    let keypair = mtls.callback_client_keypair();
-    let chain: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(keypair.certificate_chain_pem().as_bytes())
-            .collect::<Result<_, _>>()
-            .unwrap();
-    let key = PrivateKeyDer::from_pem_slice(keypair.private_key_pem().as_bytes()).unwrap();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(chain, key)
-            .unwrap(),
-    )
-}
-
 async fn backend_call(
-    address: &BackendEndpoint,
+    address: &Path,
     binding_id: open_compute_core::BindingId,
     version_id: open_compute_core::VersionId,
     descriptor_sha256: &str,
@@ -438,32 +401,11 @@ async fn backend_call(
     if let Some(length) = content_length {
         request = request.header(header::CONTENT_LENGTH, length);
     }
-    #[cfg(unix)]
-    let (mut sender, connection) = {
-        let BackendEndpoint::Unix(path) = address;
-        let stream = tokio::net::UnixStream::connect(path).await.unwrap();
+    let stream = tokio::net::UnixStream::connect(address).await.unwrap();
+    let (mut sender, connection) =
         hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
             .await
-            .unwrap()
-    };
-    #[cfg(windows)]
-    let (mut sender, connection) = {
-        let BackendEndpoint::Mtls {
-            addr,
-            client_config,
-        } = address;
-        let tcp = tokio::net::TcpStream::connect(*addr).await.unwrap();
-        let connector = tokio_rustls::TlsConnector::from(client_config.clone());
-        let server_name = rustls::pki_types::ServerName::try_from(
-            open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
-        )
-        .unwrap()
-        .to_owned();
-        let tls = connector.connect(server_name, tcp).await.unwrap();
-        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
-            .await
-            .unwrap()
-    };
+            .unwrap();
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -549,8 +491,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "{data_path}"
-master_key_file = "{data_path}/keys/master.key"
+path = "/var/lib/open-compute"
+master_key_file = "/var/lib/open-compute/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -566,8 +508,7 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-        mock.endpoint,
-        data_path = common::DUMMY_DATA_PATH
+        mock.endpoint
     ))
     .unwrap()
     .object_storage

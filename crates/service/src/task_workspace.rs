@@ -2,7 +2,7 @@
 
 use open_compute_core::{ErrorCode, PlatformError};
 use std::fs;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
@@ -14,7 +14,16 @@ pub(crate) fn create(root: &Path, prefix: &str) -> Result<tempfile::TempDir, Pla
         .prefix(prefix)
         .tempdir_in(root)
         .map_err(|_| invalid())?;
-    secure_workspace_dir(workspace.path())?;
+    let directory = rustix::fs::open(
+        workspace.path(),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| invalid())?;
+    rustix::fs::fchmod(&directory, rustix::fs::Mode::RWXU).map_err(|_| invalid())?;
     open_compute_storage::fs::ensure_dir_secure(workspace.path())?;
     let owner = format!("{OWNER}\n{}\n", std::process::id());
     open_compute_storage::fs::atomic_write(&workspace.path().join(".owner"), owner.as_bytes())?;
@@ -52,8 +61,13 @@ pub(crate) fn recover(
         let Some(pid) = owner_pid(&path) else {
             continue;
         };
-        if !owner_pid_is_dead(pid) {
+        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
             continue;
+        };
+        match rustix::process::test_kill_process(pid) {
+            Ok(()) => continue,
+            Err(rustix::io::Errno::SRCH) => {}
+            Err(_) => continue,
         }
         let lease = path.join(lease_name);
         if present_or_unknown(&lease) || present_or_unknown(&lease.with_extension("staging")) {
@@ -64,30 +78,6 @@ pub(crate) fn recover(
         fs::remove_dir_all(&path).map_err(|_| invalid())?;
     }
     Ok(())
-}
-
-fn secure_workspace_dir(path: &Path) -> Result<(), PlatformError> {
-    #[cfg(unix)]
-    {
-        let directory = rustix::fs::open(
-            path,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|_| invalid())?;
-        rustix::fs::fchmod(&directory, rustix::fs::Mode::RWXU).map_err(|_| invalid())
-    }
-    #[cfg(windows)]
-    {
-        open_compute_host::set_private_dir_permissions(path).map_err(|_| invalid())
-    }
-}
-
-fn owner_pid_is_dead(pid: i32) -> bool {
-    u32::try_from(pid).is_ok_and(open_compute_host::process_is_dead)
 }
 
 fn owner_pid(path: &Path) -> Option<i32> {
@@ -125,7 +115,7 @@ fn invalid() -> PlatformError {
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use open_compute_core::Redactor;

@@ -71,22 +71,13 @@ async fn real_compile_succeeds_when_env_set() {
             .windows(b"do-router".len())
             .any(|window| window == b"do-router")
     );
-    #[cfg(unix)]
-    let (broker_socket, socket_address) = {
-        let p = dir.path().join("broker.sock");
-        let a = format!("unix:{}", p.to_str().unwrap());
-        (p, a)
-    };
-    #[cfg(windows)]
-    let (broker_socket, socket_address) = (
-        PathBuf::from(r"\\.\pipe\open-compute-broker-compiletest"),
-        "npipe:open-compute-broker-compiletest".to_owned(),
-    );
+    let broker_socket = dir.path().join("broker.sock");
     let provider = crate::ContainerProviderConfig::new(
         broker_socket.clone(),
         format!("sha256:{}", "a".repeat(64)),
     )
     .unwrap();
+    let socket_address = format!("unix:{}", broker_socket.to_str().unwrap());
     for (role, unconfigured, unconfigured_bytes) in [
         (crate::ConfigRole::Runtime, &compiled, &bytes),
         (

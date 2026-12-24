@@ -1,10 +1,11 @@
 //! Real CLI/process coverage for the P12 target registry and cf replacement boundary.
 
-mod common;
-
+use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -84,12 +85,12 @@ fn write_fake_cf(project: &Path, api_base_url: &str, started: &Path, version: &s
     .unwrap();
     let shim = project.join("node_modules/.bin/cf");
     fs::create_dir_all(shim.parent().unwrap()).unwrap();
-    common::write_file_mode(
+    fs::write(
         &shim,
         "#!/bin/sh\nexec node \"$(dirname \"$0\")/../cf/bin/cf\" \"$@\"\n",
-        0o755,
-    );
-    let started_js = serde_json::to_string(&started.to_string_lossy().into_owned()).unwrap();
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     let script = format!(
         r#"const args = process.argv.slice(2);
 if (args[0] === '--version') {{ console.log('{version}'); process.exit(0); }}
@@ -105,15 +106,17 @@ for (const key of ['CLOUDFLARE_API_KEY', 'CLOUDFLARE_EMAIL', 'CF_API_TOKEN', 'CF
   if (key in process.env) process.exit(82);
 }}
 if (args[0] === 'hold') {{
-  const fs = require('node:fs'); fs.writeFileSync({started_js}, '');
+  const fs = require('node:fs'); fs.writeFileSync('{}', '');
   setInterval(() => {{}}, 1000);
 }} else {{
   if (JSON.stringify(args) !== JSON.stringify(['deploy', '--config', '配置.jsonc', '', '--cwd', 'nested'])) process.exit(92);
   process.exit(37);
 }}
-"#
+"#,
+        started.display()
     );
-    common::write_file_mode(&bin, script, 0o755);
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
 
@@ -122,12 +125,13 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     let temp = TempDir::new().unwrap();
     let config_home = temp.path().join("config-home");
     fs::create_dir(&config_home).unwrap();
-    common::set_private_dir(&config_home);
+    fs::set_permissions(&config_home, fs::Permissions::from_mode(0o700)).unwrap();
     let user_root = config_home.join("user");
     fs::create_dir(&user_root).unwrap();
-    common::set_private_dir(&user_root);
+    fs::set_permissions(user_root, fs::Permissions::from_mode(0o700)).unwrap();
     let token = temp.path().join("deployer.token");
-    common::write_file_mode(&token, "fixture-deployer-token\n", 0o600);
+    fs::write(&token, "fixture-deployer-token\n").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
     let (api_base_url, server) = serve_target(5);
 
     let add = run(ocd(&config_home)
@@ -185,7 +189,7 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
     assert!(cross_major_stderr.contains("certified_cf=1.0.0-rc.7"));
     assert!(!cross_major_stderr.contains("fixture-deployer-token"));
 
-    let mut terminated = ocd(&config_home)
+    let terminated = ocd(&config_home)
         .args(["cf", "--target", "remote", "--project"])
         .arg(&project)
         .arg("hold")
@@ -200,26 +204,13 @@ fn target_commands_and_cf_wrapper_preserve_the_day1_boundary() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(started.exists(), "replacement cf did not start");
-    #[cfg(unix)]
-    let terminated = {
-        use rustix::process::{Pid, Signal, kill_process};
-        use std::os::unix::process::ExitStatusExt as _;
-        kill_process(
-            Pid::from_raw(terminated.id().try_into().unwrap()).unwrap(),
-            Signal::TERM,
-        )
-        .unwrap();
-        let output = terminated.wait_with_output().unwrap();
-        assert_eq!(output.status.signal(), Some(Signal::TERM.as_raw()));
-        output
-    };
-    #[cfg(windows)]
-    let terminated = {
-        terminated.kill().unwrap();
-        let output = terminated.wait_with_output().unwrap();
-        assert!(!output.status.success());
-        output
-    };
+    kill_process(
+        Pid::from_raw(terminated.id().try_into().unwrap()).unwrap(),
+        Signal::TERM,
+    )
+    .unwrap();
+    let terminated = terminated.wait_with_output().unwrap();
+    assert_eq!(terminated.status.signal(), Some(Signal::TERM.as_raw()));
     assert!(!String::from_utf8_lossy(&terminated.stderr).contains("fixture-deployer-token"));
 
     let remove = run(ocd(&config_home).args(["target", "remove", "remote"]));

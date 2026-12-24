@@ -22,7 +22,8 @@ fn exact_layout_and_no_future_files() {
     ] {
         let dir = root.join(name);
         assert!(dir.is_dir(), "{}", dir.display());
-        sfs::assert_private_for_test(&dir, 0o700);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", dir.display());
     }
     assert!(root.join("platform.lock").is_file());
     assert!(root.join("control.sqlite").is_file());
@@ -59,7 +60,10 @@ fn gateway_directories_are_private() {
         gateway.join("storage"),
         gateway.join("config-state"),
     ] {
-        sfs::assert_private_for_test(&path, 0o700);
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }
 
@@ -69,5 +73,8 @@ fn instance_tmp_root_is_private() {
     let data_dir = DataDir::acquire(&storage_config(&root)).unwrap();
     let path = data_dir.prepare_tmp_dir().unwrap();
     assert_eq!(path, root.join("tmp"));
-    sfs::assert_private_for_test(&path, 0o700);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }

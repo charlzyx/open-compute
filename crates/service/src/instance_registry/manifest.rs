@@ -3,12 +3,8 @@
 use super::{MANIFEST_NAME, MAX_MANIFEST_BYTES, OcdManifest, ensure_ocd_root, manifest_invalid};
 use open_compute_core::PlatformError;
 use open_compute_storage::fs::atomic_write;
-#[cfg(windows)]
-use std::fs::File;
-#[cfg(unix)]
 use std::fs::{self, File};
 use std::io::Read;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -65,15 +61,9 @@ pub(super) fn write_manifest(root: &Path, manifest: &OcdManifest) -> Result<(), 
     }
     atomic_write(&path, body.as_bytes())
         .map_err(|_| manifest_invalid("failed to persist ocd.toml"))?;
-    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
-    #[cfg(windows)]
-    open_compute_host::set_private_file_permissions(&path)
-        .map_err(|_| manifest_invalid("failed to secure ocd.toml"))?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
+    File::open(&path)
         .and_then(|file| file.sync_all())
         .map_err(|_| manifest_invalid("failed to sync ocd.toml"))
 }

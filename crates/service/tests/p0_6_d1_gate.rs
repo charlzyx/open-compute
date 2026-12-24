@@ -2,7 +2,6 @@
 
 #![cfg(feature = "test-support")]
 
-mod common;
 #[path = "p0_6_d1_gate/http_migrations.rs"]
 mod http_migrations;
 
@@ -18,14 +17,16 @@ use open_compute_core::{
     ResourceId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
-    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, ExternalServiceAddress, OsJitter, PlatformReleaseMeta,
+    StaticConfigCompiler, SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
+    verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
+    DispatchTarget, LoaderOutcome, WorkerdTransport, bind_runtime_source, serve_runtime_source,
 };
 use open_compute_service::{
-    D1BindingService, R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
+    D1BindingService, R2BindingService, SqliteKvBindingExecutor, bind_binding_backend,
+    serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::D1_DATABASE_SCHEMA_VERSION;
@@ -51,7 +52,7 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
         .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
-    let temp = common::short_tempdir();
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let storage = Arc::new(
         PlatformStorage::bootstrap(&storage_config(&temp.path().join("data")), &SystemClock)
             .unwrap(),
@@ -62,12 +63,17 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
         .await
         .expect("formal pinned runtime");
 
-    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
-    let source_listener = listeners.source_listener;
-    let binding_listener = listeners.binding_listener;
-    let external_services = listeners.external_services;
-    #[cfg(windows)]
-    let mtls = listeners.mtls;
+    let source_listener =
+        bind_runtime_source(&storage.data_dir().runtime_dir().join("source.sock"))
+            .await
+            .unwrap();
+    let source_addr = source_listener.path().to_owned();
+
+    let binding_listener =
+        bind_binding_backend(&storage.data_dir().runtime_dir().join("binding.sock"))
+            .await
+            .unwrap();
+    let binding_addr = binding_listener.path().to_owned();
     let pins = ResourcePins::new();
     let d1_config = D1Config {
         database_quota_bytes: 256 * 1024 * 1024,
@@ -161,7 +167,6 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             runtime.version_output(),
         )
         .unwrap();
-    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -171,23 +176,12 @@ async fn p0_6_real_d1_facade_and_backend_matrix() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-6-gate.lease")),
         },
-        external_services,
+        vec![
+            ExternalServiceAddress::unix("runtime-source", &source_addr).unwrap(),
+            ExternalServiceAddress::unix("binding-backend", &binding_addr).unwrap(),
+            ExternalServiceAddress::unix("observability-backend", &binding_addr).unwrap(),
+        ],
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-    ));
-    #[cfg(windows)]
-    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
-        WorkerdSupervisorOptions {
-            runtime,
-            compiler,
-            config: runtime_config(),
-            clock: Arc::new(SystemClock),
-            jitter: Arc::new(OsJitter),
-            lease_path: Some(storage.data_dir().runtime_dir().join("p0-6-gate.lease")),
-        },
-        external_services,
-        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
-        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();
@@ -688,8 +682,8 @@ fn stores(mock: &MockS3) -> (ArtifactStore, R2ObjectStore) {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "{data_path}"
-master_key_file = "{data_path}/keys/master.key"
+path = "/var/lib/open-compute"
+master_key_file = "/var/lib/open-compute/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -706,8 +700,7 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 5000
 "#,
-        mock.endpoint,
-        data_path = common::DUMMY_DATA_PATH
+        mock.endpoint
     ))
     .unwrap()
     .object_storage

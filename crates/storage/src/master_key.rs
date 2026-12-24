@@ -5,8 +5,9 @@ use open_compute_core::config::DataConfig;
 use open_compute_core::{ErrorCode, PlatformError, SecretBytes};
 use rand::TryRngCore;
 use sha2::{Digest, Sha256};
-use std::fs as stdfs;
+use std::fs::{self as stdfs, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -224,8 +225,12 @@ fn persist_generated_key(
     temp_path: &Path,
     encoded: &[u8],
 ) -> Result<(), PlatformError> {
-    let mut file =
-        open_compute_host::open_regular_nofollow(temp_path, true, true, true).map_err(|_| {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp_path)
+        .map_err(|_| {
             PlatformError::new(
                 ErrorCode::PathInvalid,
                 "failed to create master key temp file",

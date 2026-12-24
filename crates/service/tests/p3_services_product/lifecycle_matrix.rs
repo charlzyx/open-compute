@@ -538,13 +538,5 @@ pub(super) async fn run() {
     wait_service_counts(&service_invocations, (0, 0, 0)).await;
     assert!(version_pins.count(asset_version.id) <= 1);
 
-    // Drop cloned handles holding PlatformStorage before harness drops _temp on Windows.
-    drop(controller);
-    drop(service_invocations);
-    drop(version_pins);
-    drop(supervisor);
-    drop(transport);
-    drop(artifacts);
-    drop(storage);
     harness.stop().await;
 }

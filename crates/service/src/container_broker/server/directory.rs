@@ -200,7 +200,6 @@ mod tests {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"second");
-        #[cfg(unix)]
         assert!(
             std::fs::read_dir(directory.path())
                 .unwrap()
