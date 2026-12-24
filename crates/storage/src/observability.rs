@@ -7,7 +7,6 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -142,7 +141,7 @@ impl ObservabilityStore {
         max_database_bytes: u64,
     ) -> Result<Self, PlatformError> {
         let retention_ms = i64::try_from(retention_ms).map_err(|_| invalid())?;
-        let path = crate::control_db::leaf_nofollow_path(path)?;
+        let path = crate::control_db::canonical_database_path(path)?;
         let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -158,10 +157,6 @@ impl ObservabilityStore {
             .and_then(|()| connection.pragma_update(None, "journal_mode", "WAL"))
             .and_then(|()| connection.pragma_update(None, "synchronous", "FULL"))
             .map_err(|_| unavailable())?;
-        // Migrate before applying the byte cap. A database already at the cap
-        // has no free pages, and a migration that adds an index (V3) would
-        // otherwise fail with SQLITE_FULL and leave the instance unable to start.
-        migrate(&mut connection)?;
         let page_size: u64 = connection
             .pragma_query_value(None, "page_size", |row| row.get(0))
             .map_err(|_| unavailable())?;
@@ -174,6 +169,7 @@ impl ObservabilityStore {
         connection
             .pragma_update(None, "max_page_count", max_pages)
             .map_err(|_| unavailable())?;
+        migrate(&mut connection)?;
         quick_check(&connection)?;
         bind_instance(&connection, instance_id)?;
         Ok(Self {

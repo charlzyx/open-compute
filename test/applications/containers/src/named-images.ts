@@ -1,30 +1,55 @@
 import { DurableObject } from "cloudflare:workers";
+import { directoryAction } from "./directory-snapshots";
 import { execOptionsLifecycle } from "./exec-options-lifecycle";
+import { execUsersLifecycle } from "./exec-users-lifecycle";
+import {
+  fixtureErrorCode,
+  fixtureFailureDiagnostic,
+  readinessDiagnostic,
+} from "./failure-diagnostic";
 import { signalsLifecycle } from "./signals-lifecycle";
 
 type NativeContainer = NonNullable<DurableObjectState["container"]>;
 
-async function ready(native: NativeContainer): Promise<Response> {
+async function ready(
+  native: NativeContainer,
+  diagnostic: NamedDiagnostic,
+): Promise<Response> {
   const deadline = Date.now() + 20000;
+  let attempts = 0;
+  let lastStatus: number | null = null;
+  let lastError: unknown;
   while (Date.now() < deadline) {
+    attempts++;
+    lastStatus = null;
+    lastError = undefined;
     try {
       const response = await native.getTcpPort(8080).fetch(
         new Request("http://container/", {
           signal: AbortSignal.timeout(1000),
         }),
       );
+      lastStatus = response.status;
       if (response.ok) return response;
       await response.body?.cancel();
-    } catch {
+    } catch (error) {
+      lastError = error;
       // The main process can start before its HTTP listener.
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
+  diagnostic.readiness = await readinessDiagnostic(
+    native,
+    attempts,
+    lastStatus,
+    lastError,
+  );
   throw new Error("named container HTTP readiness exceeded its bound");
 }
 
 interface NamedDiagnostic {
   phase: string;
+  readiness?: Awaited<ReturnType<typeof readinessDiagnostic>>;
   output?: {
     exitCode: number;
     stdoutBytes: number;
@@ -33,20 +58,37 @@ interface NamedDiagnostic {
   };
 }
 
-function namedErrorCode(error: unknown): string | null {
-  const message = error instanceof Error ? error.message : "";
-  return (
+async function basicNetworkProbe(native: NativeContainer) {
+  const process = await native.exec([
+    "python3",
+    "-c",
     [
-      "DO_RUNTIME_EXCEPTION",
-      "DO_INTERNAL_PROTOCOL_ERROR",
-      "DO_VERSION_STALE",
-      "CONTAINER_UNAVAILABLE",
-      "VERSION_INVARIANT_VIOLATION",
-    ].find((code) => message === code) ?? null
-  );
+      "import http.client,json",
+      "def probe(host):",
+      " connection = http.client.HTTPConnection('203.0.113.1',80,timeout=5)",
+      " try:",
+      "  connection.request('GET','/basic-egress',headers={'Host':host,'Connection':'close'})",
+      "  response = connection.getresponse()",
+      "  assert response.status == 200",
+      "  return response.read(64).decode()",
+      " except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError, ConnectionRefusedError):",
+      "  return 'denied'",
+      " finally:",
+      "  connection.close()",
+      "print(json.dumps([probe('p23-specific.invalid'),probe('p23-unmatched.invalid')]))",
+    ].join("\n"),
+  ]);
+  const output = await process.output();
+  if (output.exitCode !== 0 || output.stderr.byteLength !== 0)
+    throw new Error("Basic networking probe failed");
+  return JSON.parse(new TextDecoder().decode(output.stdout));
 }
 
-export class NamedImageContainer extends DurableObject {
+interface NamedImageEnv {
+  OBJECTS: DurableObjectNamespace;
+}
+
+export class NamedImageContainer extends DurableObject<NamedImageEnv> {
   async fetch(request: Request): Promise<Response> {
     const diagnostic: NamedDiagnostic = { phase: "named-handler-enter" };
     try {
@@ -57,7 +99,7 @@ export class NamedImageContainer extends DurableObject {
           ok: false,
           diagnostic: "controlled-fixture",
           ...diagnostic,
-          nativeErrorCode: namedErrorCode(error),
+          ...(await fixtureFailureDiagnostic(error)),
         },
         { status: 500 },
       );
@@ -74,11 +116,19 @@ export class NamedImageContainer extends DurableObject {
       throw new Error("native container attachment is required");
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path === "/named/basic-network") {
+      diagnostic.phase = "named-basic-network";
+      return Response.json(await basicNetworkProbe(native));
+    }
     diagnostic.phase = "named-images";
     const images = native.images;
     const base = images.base;
     if (base === undefined || images.alternate === undefined)
       throw new Error("both named images are required");
+    if (path.startsWith("/named/directory/")) {
+      diagnostic.phase = "directory-action";
+      return directoryAction(native, base, request);
+    }
     if (path === "/named/images") {
       const first = native.images;
       const second = native.images;
@@ -155,8 +205,10 @@ export class NamedImageContainer extends DurableObject {
       ![
         "/named/start",
         "/named/exec-options",
+        "/named/exec-users",
         "/named/snapshot-write",
         "/named/snapshot",
+        "/named/snapshot-default",
         "/named/snapshot-state",
         "/named/restore",
       ].includes(path)
@@ -182,24 +234,34 @@ export class NamedImageContainer extends DurableObject {
       if (image === undefined) throw new Error("named image is required");
       if (path === "/named/start") {
         const instance = url.searchParams.get("instance");
-        if (instance !== null && instance !== "lite")
+        if (instance !== null && instance !== "lite" && instance !== "basic")
           return new Response("invalid instance", { status: 400 });
-        native.start({
-          image,
-          enableInternet: false,
-          labels: options.labels,
-          ...(instance === "lite"
-            ? { instance: "lite" }
-            : alias === "alternate"
-              ? {
-                  instance: { vcpu: 0.03125, memoryMib: 128, diskMb: 1000 },
-                }
-              : {}),
-        });
+        if (instance === "basic") {
+          if (url.searchParams.get("intercept") === "1")
+            await native.interceptOutboundHttp(
+              "p23-specific.invalid",
+              this.env.OBJECTS.getByName("network-http-specific"),
+            );
+          native.start({ image, instance: "basic", labels: options.labels });
+          this.ctx.waitUntil(native.monitor().catch(() => undefined));
+        } else {
+          native.start({
+            image,
+            enableInternet: false,
+            labels: options.labels,
+            ...(instance === "lite"
+              ? { instance: "lite" }
+              : alias === "alternate"
+                ? {
+                    instance: { vcpu: 0.03125, memoryMib: 128, diskMb: 1000 },
+                  }
+                : {}),
+          });
+        }
       } else native.start({ ...options, image });
     }
     diagnostic.phase = "named-readiness";
-    const response = await ready(native);
+    const response = await ready(native, diagnostic);
     if (path === "/named/start")
       return Response.json({
         image: (await response.text()).trim(),
@@ -208,9 +270,10 @@ export class NamedImageContainer extends DurableObject {
       });
     diagnostic.phase = "named-ready-body-cancel";
     await response.body?.cancel();
+    if (path === "/named/exec-users") return execUsersLifecycle(native, true);
     if (path === "/named/exec-options") {
       try {
-        return await execOptionsLifecycle(native);
+        return await execOptionsLifecycle(native, diagnostic);
       } finally {
         await native.destroy();
       }
@@ -253,7 +316,7 @@ export class NamedImageContainer extends DurableObject {
         throw new Error("snapshot fixture write failed");
       return Response.json({ written: value });
     }
-    if (path === "/named/snapshot") {
+    if (path === "/named/snapshot" || path === "/named/snapshot-default") {
       this.ctx.storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS snapshot_diagnostic_phase (phase TEXT NOT NULL, native_error_code TEXT, response_bytes INTEGER)",
       );
@@ -266,9 +329,12 @@ export class NamedImageContainer extends DurableObject {
               "CAPTURE_REQUESTED",
             );
             try {
-              const snapshot = await native.snapshotContainer({
-                name: "fixture-saved",
-              });
+              const snapshot =
+                path === "/named/snapshot-default"
+                  ? await native.snapshotContainer()
+                  : await native.snapshotContainer({ name: "fixture-saved" });
+              // Keep the source alive while the caller verifies and restores its archive.
+              this.ctx.waitUntil(native.monitor().catch(() => undefined));
               const body = new TextEncoder().encode(JSON.stringify(snapshot));
               this.ctx.storage.sql.exec(
                 "INSERT INTO snapshot_diagnostic_phase VALUES (?, NULL, ?)",
@@ -281,7 +347,7 @@ export class NamedImageContainer extends DurableObject {
               this.ctx.storage.sql.exec(
                 "INSERT INTO snapshot_diagnostic_phase VALUES (?, ?, NULL)",
                 "CAPTURE_REJECTED",
-                namedErrorCode(error),
+                fixtureErrorCode(error),
               );
               controller.error(new Error("snapshot fixture capture failed"));
             }

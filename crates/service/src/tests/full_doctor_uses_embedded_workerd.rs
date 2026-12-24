@@ -22,8 +22,8 @@ endpoint = "{}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{}"
-secret_access_key_file = "{}"
+access_key_id_file = '{}'
+secret_access_key_file = '{}'
 verify_tls = true
 prefix = "system/"
 max_retries = 1
@@ -38,7 +38,13 @@ request_timeout_ms = 5000
     let path = write_config(dir.path(), &format!("{s3}\n{extra}"));
     let loaded = load_fixture_platform_config(&path);
     assert!(loaded.config.data.path.join("control.sqlite").exists());
-    let report = doctor_report(&loaded, DoctorMode::Full, None).await;
+    let report = doctor_report(
+        &loaded,
+        DoctorMode::Full,
+        crate::instance_registry::ServiceScope::User,
+        None,
+    )
+    .await;
     assert_eq!(
         check(&report, "runtime_cycle").status,
         CheckStatus::Ok,

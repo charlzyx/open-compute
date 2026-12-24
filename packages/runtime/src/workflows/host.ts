@@ -3,7 +3,6 @@ import { modulesFor } from "../loader/modules.js";
 import type { LoaderEnv } from "../loader/protocol.js";
 import {
   doPolicy,
-  loadTenantStub,
   resolveSnapshot,
   snapshotWorkerCode,
   stableCode,
@@ -68,7 +67,6 @@ export async function handleWorkflow(
   ctx: ExecutionContext,
   validation: boolean,
 ) {
-  let releaseTenant = (): void => {};
   try {
     // Consume the private request before entering RPC, including validation's
     // null body. An unread body can retain the reused HTTP/1 connection.
@@ -91,20 +89,18 @@ export async function handleWorkflow(
       env,
       { loaderKey, expected },
       validation ? "probe" : "runtime",
-      request.headers.get("x-open-compute-internal-token"),
     );
     const built = modulesFor(snapshot, validation, className, false, true);
     const versionId = loaderKey.split("/")[2]!;
     let cold = false;
     const key = `workflow/${validation}/${loaderKey}/${expected}/${className}/${body.versionDescriptorSha256}`;
-    const loadedTenant = await loadTenantStub(env, loaderKey, key, async () => {
+    const loaded = env.LOADER.get(key, async () => {
       cold = true;
       const code = {
         ...(await snapshotWorkerCode(
           env,
           snapshot,
           validation ? "probe" : "runtime",
-          request.headers.get("x-open-compute-internal-token"),
         )),
         mainModule: built.mainModule,
         modules: built.modules,
@@ -124,11 +120,10 @@ export async function handleWorkflow(
       };
       return code;
     });
-    releaseTenant = loadedTenant.release;
     const target = validation
-      ? loadedTenant.stub.getEntrypoint<LoadedWorkflow>("__OpenComputeWorkflow")
+      ? loaded.getEntrypoint<LoadedWorkflow>("__OpenComputeWorkflow")
       : observedEntrypoint<LoadedWorkflow>(
-          loadedTenant.stub,
+          loaded,
           env.WORKER_LOADER_FACTORY,
           ctx,
           snapshot.observability,
@@ -184,7 +179,5 @@ export async function handleWorkflow(
       });
     }
     return new Response(null, { status: 503 });
-  } finally {
-    releaseTenant();
   }
 }

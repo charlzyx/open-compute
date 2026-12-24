@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -15,18 +18,17 @@ use open_compute_core::{
     SystemSchedulerClock, WorkerId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry, OsJitter,
-    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
-    WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::http::{self, HttpState};
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
     D1ApiState, D1BindingService, HealthCoordinator, KvApiState, MetricsRegistry, R2ApiState,
-    R2BindingService, SqliteKvBindingExecutor, bind_binding_backend, serve_binding_backend,
+    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::d1::{D1DatabaseRepository, D1Paths};
@@ -39,6 +41,7 @@ use open_compute_workers::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -175,16 +178,13 @@ pub(super) struct GateStack {
     pub(super) supervisor: Arc<WorkerdSupervisor>,
     pub(super) scheduler: Arc<SchedulerService>,
     pub(super) d1: Arc<D1BindingService>,
+    _sockets: tempfile::TempDir,
     shutdown: tokio::sync::watch::Sender<bool>,
     source_task: JoinHandle<Result<(), open_compute_core::PlatformError>>,
     binding_task: JoinHandle<Result<(), open_compute_core::PlatformError>>,
 }
 
 impl GateStack {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "scenario helpers keep distinct fixture identities explicit"
-    )]
     pub(super) async fn start(
         storage: Arc<PlatformStorage>,
         scheduler_store: Arc<SchedulerStore>,
@@ -200,12 +200,15 @@ impl GateStack {
             verify_runtime_binary(&lock, &workerd, Duration::from_secs(10), &Redactor::new())
                 .await
                 .expect("formal pinned runtime");
-        let source_auth = GenerationAuthRegistry::new();
-        let binding_auth = GenerationAuthRegistry::new();
-        let source_listener = bind_runtime_source().await.unwrap();
-        let source_addr = source_listener.local_addr().unwrap();
-        let binding_listener = bind_binding_backend().await.unwrap();
-        let binding_addr = binding_listener.local_addr().unwrap();
+
+        // Socket names must stay short even when retained database evidence has a long path.
+        let sockets = common::short_tempdir();
+        let listeners = common::TestInternalListeners::bind(sockets.path()).await;
+        let source_listener = listeners.source_listener;
+        let binding_listener = listeners.binding_listener;
+        let external_services = listeners.external_services;
+        #[cfg(windows)]
+        let mtls = listeners.mtls;
         let d1 = Arc::new(D1BindingService::new(
             storage.clone(),
             pins.clone(),
@@ -224,9 +227,9 @@ impl GateStack {
                 open_compute_service::runtime_bridge::python_runtime_pin(&runtime),
             )
             .unwrap();
-            let auth = source_auth.clone();
+
             async move {
-                serve_runtime_source(source_listener, source, auth, None, async move {
+                serve_runtime_source(source_listener, source, None, async move {
                     let _ = source_shutdown.changed().await;
                 })
                 .await
@@ -235,7 +238,7 @@ impl GateStack {
         let binding_task = tokio::spawn({
             let backend_storage = storage.clone();
             let executor_storage = storage.clone();
-            let auth = binding_auth.clone();
+
             let backend_pins = pins.clone();
             let d1 = d1.clone();
             let scheduler_store = scheduler_store.clone();
@@ -243,7 +246,6 @@ impl GateStack {
                 serve_binding_backend(
                     binding_listener,
                     backend_storage,
-                    auth,
                     backend_pins,
                     Arc::new(SqliteKvBindingExecutor::new(
                         executor_storage,
@@ -268,16 +270,15 @@ impl GateStack {
             lock.clone(),
             assets.clone(),
             storage.data_dir().runtime_dir(),
+            sockets.path().join("ingress.sock"),
             PlatformReleaseMeta {
                 version: release.to_owned(),
             },
             Duration::from_secs(20),
             Redactor::new(),
-        )
-        .with_generation_auth(source_auth.clone())
-        .with_binding_generation_auth(binding_auth.clone());
+        );
         let supervisor_slot = Arc::new(Mutex::new(None));
-        let transport = WorkerdTransport::new(source_auth.clone(), supervisor_slot.clone())
+        let transport = WorkerdTransport::new(supervisor_slot.clone())
             .with_test_request_body_limit(32 * 1024 * 1024);
         let do_storage = storage
             .data_dir()
@@ -286,6 +287,7 @@ impl GateStack {
                 runtime.version_output(),
             )
             .unwrap();
+        #[cfg(unix)]
         let supervisor = Arc::new(WorkerdSupervisor::new(
             WorkerdSupervisorOptions {
                 runtime,
@@ -295,13 +297,23 @@ impl GateStack {
                 jitter: Arc::new(OsJitter),
                 lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
             },
-            vec![
-                ExternalServiceAddress::loopback("runtime-source", source_addr).unwrap(),
-                ExternalServiceAddress::loopback("binding-backend", binding_addr).unwrap(),
-                ExternalServiceAddress::loopback("observability-backend", binding_addr).unwrap(),
-            ],
+            external_services,
             vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-            vec![source_auth, binding_auth],
+        ));
+        #[cfg(windows)]
+        let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+            WorkerdSupervisorOptions {
+                runtime,
+                compiler,
+                config: runtime_config(),
+                clock: Arc::new(SystemClock),
+                jitter: Arc::new(OsJitter),
+                lease_path: Some(storage.data_dir().runtime_dir().join("p0-exit-gate.lease")),
+            },
+            external_services,
+            vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+            Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+            mtls,
         ));
         *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
         supervisor.start();
@@ -331,6 +343,7 @@ impl GateStack {
             supervisor,
             scheduler,
             d1,
+            _sockets: sockets,
             shutdown,
             source_task,
             binding_task,
@@ -607,11 +620,7 @@ pub(super) async fn wait_pid_change(
 }
 
 pub(super) fn kill_workerd(pid: i32) {
-    let status = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success(), "failed to SIGKILL workerd {pid}");
+    common::force_kill_pid(u32::try_from(pid).expect("workerd pid must be positive"));
 }
 
 pub(super) fn corrupt_d1(storage: &PlatformStorage, account: InstanceId, resource: ResourceId) {
@@ -629,8 +638,8 @@ pub(super) fn stores(mock: &MockS3) -> (ArtifactStore, R2ObjectStore) {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -647,7 +656,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 5000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage
@@ -684,8 +694,8 @@ pub(super) fn durable_objects_config() -> DurableObjectsConfig {
         // Product Gates exercise the DO contract, not host-volume pressure.
         // Retain a fail-closed threshold while isolating them from unrelated
         // workspace utilization; dedicated storage tests own watermark policy.
-        disk_high_watermark_percent: 98,
-        disk_stop_writes_percent: 99,
+        disk_degraded_free_bytes: 2,
+        disk_stop_writes_free_bytes: 1,
         ..DurableObjectsConfig::default()
     }
 }

@@ -35,11 +35,7 @@ pub(super) struct Fixture {
 
 pub(super) async fn prepare() -> Fixture {
     let root = repo_root();
-    std::fs::create_dir_all(root.join(".temp/p2-exit-run")).unwrap();
-    let temp = tempfile::Builder::new()
-        .prefix("chain-")
-        .tempdir_in(root.join(".temp/p2-exit-run"))
-        .unwrap();
+    let temp = tempfile::Builder::new().prefix("chain-").tempdir().unwrap();
     let evidence = Evidence(Some(temp));
     let data = evidence.0.as_ref().unwrap().path().join("data");
     let storage =
@@ -208,12 +204,7 @@ pub(super) async fn prepare() -> Fixture {
             artifacts.clone(),
             Arc::new(stack.transport.clone()),
             BundleLimits::default(),
-        )
-        .with_product_promoter(open_compute_service::product_promotion_for_test(
-            storage.clone(),
-            scheduler.clone(),
-            Arc::new(stack.transport.clone()),
-        ));
+        );
         if index == 0 {
             controller = controller.with_durable_object_migration(do_plan.clone());
         }

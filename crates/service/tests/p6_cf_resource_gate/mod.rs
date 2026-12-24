@@ -3,6 +3,8 @@
 #![cfg(feature = "test-support")]
 
 mod artifacts;
+#[path = "../common/mod.rs"]
+mod common;
 mod evidence;
 mod search;
 mod worker_loader;
@@ -30,12 +32,11 @@ use serde_json::Value;
 use std::fs;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CF_VERSION: &str = "1.0.0-beta.12";
+const CF_VERSION: &str = "1.0.0-rc.7";
 const ADMIN_TOKEN: &str = platform_process::ADMIN_TOKEN;
 const TOKEN: &str = "p6-cf-resource-gate-deployer-token";
 const READ_ONLY_TOKEN: &str = "p6-cf-resource-gate-read-only-token";

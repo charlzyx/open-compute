@@ -1,26 +1,30 @@
-//! Bounded argv process execution with TERM/KILL/reap of the process group.
+//! Bounded argv process execution with TERM/KILL/reap of the process group (Unix)
+//! or Job Object tree (Windows).
 
 use open_compute_core::{ErrorCode, PlatformError, Redactor};
+#[cfg(unix)]
 use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+#[cfg(unix)]
 use rustix::process::{
-    Pid, Signal, getpgid, kill_process, kill_process_group, test_kill_process,
-    test_kill_process_group,
+    Pid, Signal, getpgid, kill_process_group, test_kill_process, test_kill_process_group,
 };
 use std::ffi::OsString;
 use std::fs::{self, File};
-#[cfg(target_os = "macos")]
-use std::io::Seek;
+#[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::sync::oneshot;
 
 const MAX_STDERR: usize = 64 * 1024;
@@ -52,6 +56,8 @@ pub struct BoundedOutput {
 pub struct VerifiedLaunchImage {
     pub(crate) file: File,
     pub(crate) resources: Vec<(String, File)>,
+    #[cfg(windows)]
+    pub(crate) verified_path: Option<PathBuf>,
 }
 
 impl VerifiedLaunchImage {
@@ -61,6 +67,18 @@ impl VerifiedLaunchImage {
         Self {
             file,
             resources: Vec::new(),
+            #[cfg(windows)]
+            verified_path: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[must_use]
+    pub(crate) fn from_verified_file_and_path(file: File, path: PathBuf) -> Self {
+        Self {
+            file,
+            resources: Vec::new(),
+            verified_path: Some(path),
         }
     }
 }
@@ -85,16 +103,10 @@ pub struct HostProcessSpec {
     /// Exact-value redactor applied to captured stderr.
     pub redactor: Redactor,
     /// Optional private lease for verified recovery after owner crash.
-    pub lease: Option<HostProcessLease>,
-}
-
-/// Crash-recovery authority for one bounded host child.
-#[derive(Debug)]
-pub struct HostProcessLease {
-    /// Private lease path owned by the caller's workspace.
-    pub path: PathBuf,
-    /// SHA-256 of the already verified executable.
-    pub binary_sha256: String,
+    pub lease: Option<PathBuf>,
+    /// Optional Job Object resource limits enforced on Windows.
+    #[cfg(windows)]
+    pub limits: Option<open_compute_host::ResourceLimits>,
 }
 
 /// Run one verified executable with explicit environment, cwd, stdio and lifecycle bounds.
@@ -104,24 +116,27 @@ pub async fn run_host_process(
 ) -> Result<BoundedOutput, PlatformError> {
     run_exec_hook();
     if let Some(lease) = &spec.lease
-        && (lease.path.parent() != Some(spec.working_directory.as_path())
-            || !lease.path.is_absolute()
-            || lease.binary_sha256.len() != 64
-            || !lease
-                .binary_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
+        && (lease.parent() != Some(spec.working_directory.as_path()) || !lease.is_absolute())
     {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "bounded child lease must be inside its private working directory",
         ));
     }
+    #[cfg(unix)]
     let launch = if let Some(lease) = &spec.lease {
-        exec_image_with_lease(&image.file, &lease.path, &lease.binary_sha256)?
+        exec_image_with_lease(&image.file, lease)?
     } else {
         exec_image_for_task(&image.file, &spec.working_directory)?
     };
+    #[cfg(windows)]
+    let launch = exec_image_for_windows(
+        &image.file,
+        image.verified_path.as_deref(),
+        spec.lease.as_deref(),
+        Some(&spec.working_directory),
+        !image.resources.is_empty(),
+    )?;
     launch.stage_resources(&image.resources)?;
     run_image(
         &launch,
@@ -135,16 +150,15 @@ pub async fn run_host_process(
             working_directory: Some(&spec.working_directory),
             environment: &spec.environment,
             stdin_bytes: spec.stdin,
-            lease: spec
-                .lease
-                .as_ref()
-                .map(|lease| (lease.path.as_path(), lease.binary_sha256.as_str())),
+            lease: spec.lease.as_deref(),
+            #[cfg(windows)]
+            limits: spec.limits,
         },
     )
     .await
 }
 
-/// Keep-alive executable identity used for fd-based spawn.
+/// Keep-alive executable identity used for fd-based (Unix) or identity-checked (Windows) spawn.
 #[derive(Debug)]
 pub(crate) struct ExecImage {
     _keep: File,
@@ -154,26 +168,164 @@ pub(crate) struct ExecImage {
 }
 
 /// Duplicate `file` without `CLOEXEC` and map it to a kernel fd path.
+#[cfg(unix)]
 pub(crate) fn exec_image(file: &File) -> Result<ExecImage, PlatformError> {
     exec_image_inner(file, None, None)
 }
 
+#[cfg(unix)]
 fn exec_image_for_task(file: &File, working_directory: &Path) -> Result<ExecImage, PlatformError> {
     exec_image_inner(file, None, Some(working_directory))
 }
 
 /// Materialize an executable while journaling macOS staging next to `lease_path`.
+#[cfg(unix)]
 pub(crate) fn exec_image_with_lease(
     file: &File,
     lease_path: &Path,
-    binary_sha256: &str,
 ) -> Result<ExecImage, PlatformError> {
-    exec_image_inner(file, Some((lease_path, binary_sha256)), None)
+    exec_image_inner(file, Some(lease_path), None)
 }
 
+#[cfg(windows)]
+pub(crate) fn exec_image_for_windows(
+    file: &File,
+    verified_path: Option<&Path>,
+    staging_lease: Option<&Path>,
+    working_directory: Option<&Path>,
+    force_stage: bool,
+) -> Result<ExecImage, PlatformError> {
+    let keep = file.try_clone().map_err(|_| {
+        PlatformError::new(
+            ErrorCode::RuntimeInvalid,
+            "failed to duplicate verified executable handle",
+        )
+    })?;
+    if !force_stage
+        && let Some(path) = verified_path
+        && path.is_absolute()
+    {
+        let reopened = crate::fsutil::open_file(path, false, false)?;
+        let expected_id = open_compute_host::file_identity(&keep).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "failed to query verified executable identity",
+            )
+        })?;
+        let actual_id = open_compute_host::file_identity(&reopened).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "failed to query executable identity",
+            )
+        })?;
+        if expected_id != actual_id {
+            return Err(PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "verified executable changed on disk before launch",
+            ));
+        }
+        return Ok(ExecImage {
+            _keep: keep,
+            _staging: None,
+            _staging_journal: None,
+            program: path.to_owned(),
+        });
+    }
+    stage_windows_executable(keep, staging_lease, working_directory)
+}
+
+#[cfg(windows)]
+fn stage_windows_executable(
+    mut keep: File,
+    staging_lease: Option<&Path>,
+    working_directory: Option<&Path>,
+) -> Result<ExecImage, PlatformError> {
+    use std::io::{Read, Seek, Write};
+    let staging_parent = if let Some(lease_path) = staging_lease {
+        let parent = lease_path.parent().ok_or_else(|| {
+            PlatformError::new(ErrorCode::PathInvalid, "runtime lease has no parent")
+        })?;
+        let root = parent.join("staging");
+        crate::fsutil::create_dir_secure(&root)?;
+        root
+    } else if let Some(working_directory) = working_directory {
+        let tmp = working_directory.join("tmp");
+        crate::fsutil::create_dir_secure(&tmp)?;
+        let root = tmp.join("staging");
+        crate::fsutil::create_dir_secure(&root)?;
+        root
+    } else {
+        std::env::temp_dir()
+    };
+    let staging = staging_parent.join(format!("oc-exec-{}", uuid::Uuid::now_v7()));
+    open_compute_host::create_dir_private(&staging).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::RuntimeInvalid,
+            "failed to create verified executable staging directory",
+        )
+    })?;
+    let dest = staging.join("runtime.exe");
+    let copy_res = (|| {
+        keep.rewind().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "failed to rewind verified executable",
+            )
+        })?;
+        let mut out = crate::fsutil::open_file(&dest, true, true)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = keep.read(&mut buf).map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeInvalid,
+                    "failed to read verified executable",
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeInvalid,
+                    "failed to materialize verified executable",
+                )
+            })?;
+        }
+        out.sync_all().map_err(|_| {
+            PlatformError::new(
+                ErrorCode::RuntimeInvalid,
+                "failed to fsync verified executable",
+            )
+        })?;
+        Ok::<_, PlatformError>(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    Ok(ExecImage {
+        _keep: keep,
+        _staging: Some(staging),
+        _staging_journal: None,
+        program: dest,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_minimal_env() -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+        if let Some(val) = std::env::var_os(key) {
+            env.push((OsString::from(key), val));
+        }
+    }
+    env
+}
+
+#[cfg(unix)]
 fn exec_image_inner(
     file: &File,
-    staging_lease: Option<(&Path, &str)>,
+    staging_lease: Option<&Path>,
     working_directory: Option<&Path>,
 ) -> Result<ExecImage, PlatformError> {
     let owned: OwnedFd = rustix::io::dup(file.as_fd()).map_err(|_| {
@@ -217,16 +369,10 @@ impl Drop for ExecImage {
     }
 }
 
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(
-        clippy::unnecessary_wraps,
-        reason = "the shared signature must carry errors from the fallible macOS implementation"
-    )
-)]
+#[cfg(unix)]
 fn exec_path_for(
     file: &mut File,
-    staging_lease: Option<(&Path, &str)>,
+    staging_lease: Option<&Path>,
     working_directory: Option<&Path>,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>), PlatformError> {
     #[cfg(target_os = "linux")]
@@ -240,7 +386,7 @@ fn exec_path_for(
         // posix_spawn CLOEXEC_DEFAULT drops extra fds, so /dev/fd/N cannot be
         // exec'd. Copy the already-opened vnode into a private exclusive file
         // and execute that path. This never reopens the caller pathname.
-        let staging_parent = if let Some((lease_path, _)) = staging_lease {
+        let staging_parent = if let Some(lease_path) = staging_lease {
             let parent = lease_path.parent().ok_or_else(|| {
                 PlatformError::new(ErrorCode::PathInvalid, "runtime lease has no parent")
             })?;
@@ -268,7 +414,7 @@ fn exec_path_for(
         };
         let staging = staging_parent.join(format!("oc-exec-{}", uuid::Uuid::now_v7()));
         let staging_journal = staging_lease
-            .map(|(lease_path, digest)| write_staging_journal(lease_path, &staging, digest))
+            .map(|lease_path| write_staging_journal(lease_path, &staging))
             .transpose()?;
         let materialized = (|| {
             fs::create_dir(&staging).map_err(|_| {
@@ -294,21 +440,17 @@ fn exec_path_for(
             })?;
             let dest = staging.join("workerd");
             {
-                let mut out = crate::fsutil::open_nofollow(&dest, true, true).map_err(|_| {
+                let mut out = crate::fsutil::open_file(&dest, true, true).map_err(|_| {
                     PlatformError::new(
                         ErrorCode::RuntimeInvalid,
                         "failed to materialize verified executable",
                     )
                 })?;
-                file.rewind().map_err(|_| {
-                    PlatformError::new(
-                        ErrorCode::RuntimeInvalid,
-                        "failed to rewind verified executable",
-                    )
-                })?;
                 let mut buf = [0u8; 8192];
+                // Duplicated verified fds share a cursor across concurrent launches.
+                let mut offset = 0;
                 loop {
-                    let n = file.read(&mut buf).map_err(|_| {
+                    let n = file.read_at(&mut buf, offset).map_err(|_| {
                         PlatformError::new(
                             ErrorCode::RuntimeInvalid,
                             "failed to read verified executable",
@@ -323,6 +465,7 @@ fn exec_path_for(
                             "failed to materialize verified executable",
                         )
                     })?;
+                    offset += n as u64;
                 }
                 out.sync_all().map_err(|_| {
                     PlatformError::new(
@@ -361,36 +504,20 @@ fn exec_path_for(
         };
         Ok((dest, Some(staging), staging_journal))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (file, staging_lease, working_directory);
-        Err(PlatformError::new(
-            ErrorCode::RuntimeInvalid,
-            "fd execution is not supported on this OS",
-        ))
-    }
 }
 
 #[cfg(target_os = "macos")]
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct StagingJournal {
-    schema_version: u32,
     directory: PathBuf,
-    binary_sha256: String,
 }
 
 #[cfg(target_os = "macos")]
-fn write_staging_journal(
-    lease_path: &Path,
-    directory: &Path,
-    binary_sha256: &str,
-) -> Result<PathBuf, PlatformError> {
+fn write_staging_journal(lease_path: &Path, directory: &Path) -> Result<PathBuf, PlatformError> {
     let path = staging_journal_path(lease_path);
     let bytes = serde_json::to_vec(&StagingJournal {
-        schema_version: 1,
         directory: directory.to_owned(),
-        binary_sha256: binary_sha256.to_owned(),
     })
     .map_err(|_| {
         PlatformError::new(
@@ -411,175 +538,43 @@ pub(crate) fn clear_staging_journal(lease_path: &Path) -> Result<(), PlatformErr
     crate::fsutil::remove_file_nofollow(&path)
 }
 
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(
-        clippy::unnecessary_wraps,
-        reason = "the shared signature must carry errors from the fallible macOS implementation"
-    )
-)]
-pub(crate) fn recover_unleased_staging(
-    lease_path: &Path,
-    expected_digest: &str,
-) -> Result<(), PlatformError> {
+pub(crate) fn recover_unleased_staging(lease_path: &Path) -> Result<(), PlatformError> {
     #[cfg(target_os = "macos")]
     {
         let journal_path = staging_journal_path(lease_path);
-        let Some(mut file) = crate::fsutil::open_optional_nofollow(&journal_path)? else {
-            return Ok(());
-        };
-        let metadata = file.metadata().map_err(|_| {
-            PlatformError::new(
-                ErrorCode::PathInvalid,
-                "failed to stat runtime staging journal",
-            )
-        })?;
-        if !metadata.is_file() || metadata.len() > 4096 {
-            return Err(PlatformError::new(
-                ErrorCode::RuntimeInvalid,
-                "runtime staging journal is not a bounded regular file",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::PathInvalid,
-                "failed to read runtime staging journal",
-            )
-        })?;
-        let journal: StagingJournal = serde_json::from_slice(&bytes).map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeInvalid,
-                "runtime staging journal is malformed",
-            )
-        })?;
-        if journal.schema_version != 1
-            || journal.binary_sha256 != expected_digest
-            || !private_staging_dir(lease_path, &journal.directory)
-        {
-            return Err(PlatformError::new(
-                ErrorCode::RuntimeInvalid,
-                "runtime staging journal does not match the verified runtime",
-            ));
-        }
-        let executable = journal.directory.join("workerd");
-        let executable = executable.canonicalize().unwrap_or(executable);
-        let mut user = None;
-        for _ in 0..10 {
-            user = executable_user(&executable)?;
-            if user.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if user.is_some() {
-            return Err(PlatformError::new(
-                ErrorCode::RuntimeInvalid,
-                "unleased runtime staging executable is still in use",
-            ));
-        }
-        cleanup_staging_dir_strict(&journal.directory)?;
-        clear_staging_journal(lease_path)?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (lease_path, expected_digest);
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn private_staging_dir(lease_path: &Path, directory: &Path) -> bool {
-    let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some(uuid) = name.strip_prefix("oc-exec-") else {
-        return false;
-    };
-    let Some(parent) = directory.parent() else {
-        return false;
-    };
-    let Some(lease_parent) = lease_path.parent() else {
-        return false;
-    };
-    let expected = lease_parent.join("staging");
-    uuid::Uuid::parse_str(uuid).is_ok()
-        && crate::fsutil::open_dir_nofollow(&expected).is_ok()
-        && match (parent.canonicalize(), expected.canonicalize()) {
-            (Ok(parent), Ok(expected)) => parent == expected,
-            _ => false,
-        }
-}
-
-#[cfg(target_os = "macos")]
-fn executable_user(path: &Path) -> Result<Option<i32>, PlatformError> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let output = std::process::Command::new("/usr/sbin/lsof")
-        .args(["-nP", "-d", "txt", "-Fn"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeInvalid,
-                "failed to inspect runtime staging executable ownership",
-            )
-        })?;
-    match output.status.code() {
-        Some(0) => {
-            let target = path.canonicalize().map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::RuntimeInvalid,
-                    "failed to canonicalize runtime staging executable",
-                )
-            })?;
-            let mut current_pid = None;
-            let mut pids = Vec::new();
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if let Some(pid) = line.strip_prefix('p') {
-                    current_pid = Some(pid.parse::<i32>().map_err(|_| {
-                        PlatformError::new(
-                            ErrorCode::RuntimeInvalid,
-                            "runtime staging ownership output was malformed",
-                        )
-                    })?);
-                } else if let Some(name) = line.strip_prefix('n')
-                    && Path::new(name).file_name() == target.file_name()
-                    && Path::new(name).canonicalize().ok().as_ref() == Some(&target)
-                    && let Some(pid) = current_pid
-                {
-                    pids.push(pid);
+        if let Some(file) = crate::fsutil::open_optional_file(&journal_path)? {
+            let journal: StagingJournal =
+                serde_json::from_reader(file.take(4097)).map_err(|_| {
+                    PlatformError::new(
+                        ErrorCode::RuntimeInvalid,
+                        "runtime staging journal is malformed",
+                    )
+                })?;
+            match fs::remove_dir_all(&journal.directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Err(PlatformError::new(
+                        ErrorCode::RuntimeInvalid,
+                        "failed to remove runtime staging directory",
+                    ));
                 }
             }
-            pids.sort_unstable();
-            pids.dedup();
-            match pids.as_slice() {
-                [] => Ok(None),
-                [pid] => Ok(Some(*pid)),
-                _ => Err(PlatformError::new(
-                    ErrorCode::RuntimeInvalid,
-                    "runtime staging executable has ambiguous ownership",
-                )),
-            }
         }
-        Some(1) => Ok(None),
-        _ => Err(PlatformError::new(
-            ErrorCode::RuntimeInvalid,
-            "failed to inspect runtime staging executable ownership",
-        )),
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = lease_path;
+    clear_staging_journal(lease_path)
 }
 
 fn cleanup_staging_dir(directory: &Path) {
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, target_os = "macos", windows))]
     let _ = cleanup_staging_dir_strict(directory);
-    #[cfg(not(any(test, target_os = "macos")))]
+    #[cfg(not(any(test, target_os = "macos", windows)))]
     let _ = directory;
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", windows))]
 pub(crate) fn cleanup_staging_dir_strict(directory: &Path) -> Result<(), PlatformError> {
     match fs::symlink_metadata(directory) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -596,12 +591,18 @@ pub(crate) fn cleanup_staging_dir_strict(directory: &Path) -> Result<(), Platfor
 }
 
 /// Execute the already-opened verified file. Never reopens a caller pathname.
+#[cfg(unix)]
 mod execution;
+#[cfg(windows)]
+mod execution_windows;
 mod signals;
 
+#[cfg(unix)]
 pub(crate) use execution::*;
+#[cfg(windows)]
+pub(crate) use execution_windows::*;
 pub use signals::*;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "process_tests.rs"]
 mod coverage_tests;

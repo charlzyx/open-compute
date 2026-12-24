@@ -24,12 +24,12 @@ async fn upgrade_replaces_binary_and_restarts_instances() {
     let config = write_loadable_config(temp.path());
     registry
         .register(
-            &config.canonicalize().unwrap(),
+            &canonical_path(&config),
             ServiceScope::User,
             SystemTime::now(),
         )
         .unwrap();
-    let manager = FakeServiceManager::default();
+    let manager = FakeServiceManager::with_daemon(registry.root_for(ServiceScope::User));
     manager
         .install(ServiceScope::User, None, &binary_path)
         .unwrap();

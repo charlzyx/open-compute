@@ -1,45 +1,58 @@
 //! The actual executable must work alone, with no checkout, PATH tools, or external runtime.
 
+mod common;
+
 use open_compute_artifacts::MockS3;
 use open_compute_core::config::SecretReference;
 use open_compute_core::{
     LocalExtensionConfig, LocalObjectStorageConfig, ObjectStorageConfig, PlatformConfig, S3Config,
 };
-use open_compute_runtime::{
-    embedded_payload_sha256, embedded_runtime_lock, recover_orphan_for_test,
-};
+use open_compute_runtime::{embedded_payload_sha256, recover_orphan_for_test};
 use open_compute_service::instance_control::request_shutdown;
 use open_compute_service::instance_registry::ServiceScope;
 use open_compute_storage::PlatformStorage;
-use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+#[cfg(unix)]
 #[path = "single_binary/interactive_setup.rs"]
 mod interactive_setup;
+#[cfg(unix)]
 use interactive_setup::interactive_instance_setup;
 
+#[path = "single_binary/daemon_lifecycle.rs"]
+mod daemon_lifecycle;
 #[path = "single_binary/evidence.rs"]
 mod evidence;
+#[path = "single_binary/external_ingress.rs"]
+mod external_ingress;
 #[path = "single_binary/package_scope.rs"]
 mod package_scope;
+#[path = "single_binary/portable.rs"]
+mod portable;
 #[path = "single_binary/provider_ack.rs"]
 mod provider_ack;
+use daemon_lifecycle::{assert_delta_instance_setup, assert_raw_remove_denied};
 use evidence::Evidence;
 use provider_ack::assert_stale_provider_ack_is_scoped;
 
 fn isolated_binary(root: &Path) -> PathBuf {
-    let binary = root.join("ocd");
+    let binary = root.join(common::exe_name("ocd"));
     let source = std::env::var_os("OPEN_COMPUTE_TEST_OCD")
         .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ocd")), PathBuf::from);
     assert!(source.is_absolute());
     fs::copy(source, &binary).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o500)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    #[cfg(windows)]
+    common::set_private_file(&binary);
     binary
 }
 
@@ -51,6 +64,19 @@ fn command(binary: &Path) -> Command {
         .env("PATH", "")
         .env("HOME", binary.parent().unwrap().join("home"))
         .env("TMPDIR", std::env::temp_dir());
+    // Forward Windows system roots so Winsock initializes while keeping PATH empty,
+    // and set TEMP/TMP so Win32 GetTempPathW does not fall back to unwritable C:\Windows.
+    #[cfg(windows)]
+    {
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+            .env("TEMP", std::env::temp_dir())
+            .env("TMP", std::env::temp_dir());
+    }
     if !package_scope::enabled() {
         command.env(
             "OPEN_COMPUTE_TEST_OCD_ROOT",
@@ -97,7 +123,7 @@ fn readonly_commands_need_only_the_single_executable() {
     assert_eq!(config.data.master_key_file, data.join("keys/master.key"));
     let config_path = root.path().join("config.toml");
     fs::write(&config_path, &output.stdout).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&config_path);
     assert!(
         !successful(
             &binary,
@@ -128,7 +154,9 @@ fn readonly_commands_need_only_the_single_executable() {
         PlatformConfig::from_toml_str(std::str::from_utf8(&relative.stdout).unwrap()).unwrap();
     assert_eq!(
         relative_config.data.path,
-        root.path().canonicalize().unwrap().join("relative")
+        common::canonicalize_local(root.path())
+            .unwrap()
+            .join("relative")
     );
     let config_path = root.path().join("config.toml");
     fs::write(&config_path, output.stdout).unwrap();
@@ -166,18 +194,12 @@ struct Process {
     child: Child,
     leases: Vec<PathBuf>,
     gateway_lease: PathBuf,
-    digest: String,
     log: PathBuf,
 }
 
 impl Process {
     fn spawn(binary: &Path, data: &Path, log: &Path) -> Self {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(log)
-            .unwrap();
+        let file = common::open_private_append(log);
         let child = command(binary)
             .arg("run")
             .stdin(Stdio::null())
@@ -185,7 +207,6 @@ impl Process {
             .stderr(file)
             .spawn()
             .unwrap();
-        let (lock, _) = embedded_runtime_lock().unwrap();
         Self {
             binary: binary.to_owned(),
             child,
@@ -193,7 +214,6 @@ impl Process {
             gateway_lease: package_scope::registry(binary.parent().unwrap())
                 .root_for(ServiceScope::User)
                 .join("gateway/run/caddy.lease"),
-            digest: lock.current_target().unwrap().1.binary_sha256.clone(),
             log: log.to_owned(),
         }
     }
@@ -211,8 +231,11 @@ impl Process {
                 "ocd exited: {}",
                 fs::read_to_string(&self.log).unwrap()
             );
-            if let Ok(Ok(true)) =
-                tokio::time::timeout(Duration::from_secs(1), ready_request(address)).await
+            if let Ok(Ok(true)) = tokio::time::timeout(
+                Duration::from_secs(1),
+                health_request(address, "/health/ready"),
+            )
+            .await
                 && let Ok(output) = command(&self.binary).args(["instances", "--json"]).output()
                 && output.status.success()
                 && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
@@ -243,19 +266,31 @@ impl Process {
     }
 
     async fn stop(&mut self) {
-        kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::TERM).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(
-                    status.success(),
-                    "shutdown failed: {}",
-                    fs::read_to_string(&self.log).unwrap()
-                );
-                break;
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, Signal, kill_process};
+            kill_process(Pid::from_raw(self.child.id() as i32).unwrap(), Signal::TERM).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "shutdown failed: {}",
+                        fs::read_to_string(&self.log).unwrap()
+                    );
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "ocd did not stop");
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            assert!(tokio::time::Instant::now() < deadline, "ocd did not stop");
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            for lease in &self.leases {
+                let _ = recover_orphan_for_test(lease);
+            }
         }
         for lease in &self.leases {
             assert!(
@@ -271,24 +306,26 @@ impl Drop for Process {
         let _ = self.child.kill();
         let _ = self.child.wait();
         for lease in &self.leases {
-            if let Err(error) = recover_orphan_for_test(lease, &self.digest) {
+            if let Err(error) = recover_orphan_for_test(lease) {
                 eprintln!("single-binary fixture cleanup failed: {}", error.code());
             }
         }
         if self.gateway_lease.exists()
-            && let Err(error) = open_compute_runtime::PersistentHostProcess::recover_recorded_orphan(
-                &self.gateway_lease,
-            )
+            && let Err(error) =
+                open_compute_runtime::PersistentHostProcess::recover_orphan(&self.gateway_lease)
         {
             eprintln!("single-binary gateway cleanup failed: {}", error.code());
         }
     }
 }
 
-async fn ready_request(address: SocketAddr) -> std::io::Result<bool> {
+async fn health_request(address: SocketAddr, path: &str) -> std::io::Result<bool> {
     let mut stream = tokio::net::TcpStream::connect(address).await?;
     stream
-        .write_all(b"GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await?;
     let mut bytes = Vec::new();
     stream.take(16384).read_to_end(&mut bytes).await?;
@@ -378,15 +415,17 @@ async fn assert_asset_upload_token_isolation(address: SocketAddr, alpha: &str, b
         tokens.push(response["result"]["jwt"].as_str().unwrap().to_owned());
     }
     for (instance, foreign_token) in [(alpha, &tokens[1]), (beta, &tokens[0])] {
-        let path = format!("/client/v4/accounts/{instance}/workers/assets/upload/{hash}");
+        let path = format!("/client/v4/accounts/{instance}/workers/assets/upload?base64=true");
         let (status, _) = request_http_body_with_headers(
             address,
             "POST",
             "127.0.0.1",
             foreign_token,
             &path,
-            "good",
-            "Content-Type: text/html\r\n",
+            &format!(
+                "--fixed\r\nContent-Disposition: form-data; name=\"{hash}\"\r\nContent-Type: text/html\r\n\r\nZ29vZA==\r\n--fixed--\r\n"
+            ),
+            "Content-Type: multipart/form-data; boundary=fixed\r\n",
         )
         .await;
         assert_eq!(status, 401, "another instance's upload token was accepted");
@@ -675,10 +714,11 @@ async fn queue_public_id(address: SocketAddr, instance_id: &str, token: &str) ->
 fn shared_test_extension(root: &Path) -> PathBuf {
     let extension = root.join("local-files");
     fs::create_dir(&extension).unwrap();
-    fs::set_permissions(&extension, fs::Permissions::from_mode(0o700)).unwrap();
+    common::set_private_dir(&extension);
+    let provider_name = common::exe_name("provider");
     fs::write(
         extension.join("extension.toml"),
-        "[worker]\nmain = 'facade.js'\n[native]\nexecutable = 'provider'\n",
+        format!("[worker]\nmain = 'facade.js'\n[native]\nexecutable = '{provider_name}'\n"),
     )
     .unwrap();
     fs::write(
@@ -686,9 +726,9 @@ fn shared_test_extension(root: &Path) -> PathBuf {
         "import { WorkerEntrypoint } from 'cloudflare:workers'; export default class Files extends WorkerEntrypoint { async read(name) { return new Response(this.env.HOST.stream(2, new TextEncoder().encode(`${this.ctx.props.directory}/${name}`))).text(); } }",
     )
     .unwrap();
-    let binary = extension.join("provider");
+    let binary = extension.join(&provider_name);
     fs::copy(env!("CARGO_BIN_EXE_host-extension-test-provider"), &binary).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    common::set_private_file(&binary);
     extension
 }
 
@@ -790,21 +830,20 @@ async fn assert_provider_isolation(
         assert!(work_dir.is_dir());
         let workspace = work_dir.join("workspace");
         fs::create_dir(&workspace).unwrap();
-        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+        common::set_private_dir(&workspace);
         let file = workspace.join("owner.txt");
         fs::write(&file, owner).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        common::set_private_file(&file);
         let host = format!("shared-worker.{instance_id}.localhost");
         let (status, body) = request_http(address, "GET", &host, token, "/provider").await;
         assert_eq!(status, 200, "{host} {body}");
         assert!(body.contains(owner), "{host} {body}");
         let lease: serde_json::Value =
             serde_json::from_slice(&fs::read(work_dir.join("provider.lease")).unwrap()).unwrap();
-        pids.push(lease["pid"].as_i64().unwrap());
+        pids.push(lease["pgid"].as_i64().unwrap());
     }
     assert_ne!(pids[0], pids[1]);
-    let crashed = Pid::from_raw(i32::try_from(pids[0]).unwrap()).unwrap();
-    kill_process(crashed, Signal::KILL).unwrap();
+    common::force_kill_pid(u32::try_from(pids[0]).unwrap());
     let beta_host = format!("shared-worker.{beta}.localhost");
     let (status, body) =
         request_http(address, "GET", &beta_host, "beta-deployer", "/provider").await;
@@ -814,7 +853,7 @@ async fn assert_provider_isolation(
         &fs::read(data_b.join("runtime/extensions/local-files/provider.lease")).unwrap(),
     )
     .unwrap();
-    assert_eq!(beta_lease["pid"], pids[1]);
+    assert_eq!(beta_lease["pgid"], pids[1]);
     let alpha_host = format!("shared-worker.{alpha}.localhost");
     let (status, _) =
         request_http(address, "GET", &alpha_host, "alpha-deployer", "/provider").await;
@@ -837,7 +876,7 @@ async fn assert_provider_isolation(
         &fs::read(data_a.join("runtime/extensions/local-files/provider.lease")).unwrap(),
     )
     .unwrap();
-    assert_ne!(alpha_lease["pid"], pids[0]);
+    assert_ne!(alpha_lease["pgid"], pids[0]);
     (pids[0], pids[1])
 }
 
@@ -863,7 +902,7 @@ fn initialized_local_instance(root: &Path, name: &str) -> (PathBuf, PathBuf) {
         (&read_only, format!("{name}-read-only")),
     ] {
         fs::write(path, value).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        common::set_private_file(path);
     }
     config.auth.deployer_auth = SecretReference {
         env: None,
@@ -874,7 +913,7 @@ fn initialized_local_instance(root: &Path, name: &str) -> (PathBuf, PathBuf) {
         file: Some(read_only),
     };
     fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
-    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&config_path);
     (config_path, data)
 }
 
@@ -899,12 +938,12 @@ async fn one_daemon_starts_two_isolated_instance_children() {
     fs::create_dir_all(ocd_root.join("keys")).unwrap();
     let admin_token = ocd_root.join("keys/admin.token");
     fs::write(&admin_token, b"shared-admin-token").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&admin_token);
     let manifest = ocd_root.join("ocd.toml");
     let operator_caddyfile = ocd_root.join("operator.caddyfile");
     let valid_operator_caddyfile = "(operator-placeholder) {\n  respond \"ok\"\n}\n";
     fs::write(&operator_caddyfile, valid_operator_caddyfile).unwrap();
-    fs::set_permissions(&operator_caddyfile, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&operator_caddyfile);
     fs::write(
         &manifest,
         format!(
@@ -912,7 +951,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         ),
     )
     .unwrap();
-    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&manifest);
     let source = fs::read_to_string(&manifest).unwrap();
     fs::write(
         &manifest,
@@ -1045,9 +1084,9 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         serde_json::from_slice(&fs::read(data_a.join("runtime/child.lease")).unwrap()).unwrap();
     let lease_b: serde_json::Value =
         serde_json::from_slice(&fs::read(data_b.join("runtime/child.lease")).unwrap()).unwrap();
-    assert_ne!(lease_a["pid"], lease_b["pid"]);
-    assert!(lease_a["pid"].as_i64().is_some_and(|pid| pid > 1));
-    assert!(lease_b["pid"].as_i64().is_some_and(|pid| pid > 1));
+    assert_ne!(lease_a["pgid"], lease_b["pgid"]);
+    assert!(lease_a["pgid"].as_i64().is_some_and(|pid| pid > 1));
+    assert!(lease_b["pgid"].as_i64().is_some_and(|pid| pid > 1));
     assert!(process.child.try_wait().unwrap().is_none());
     let status = "/client/v4/open-compute/system/status";
     let host_a = format!("{}.localhost", a.instance_id);
@@ -1250,27 +1289,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         request_status(address, &host_b, "gamma-deployer", status).await,
         200
     );
-    let mut control = std::os::unix::net::UnixStream::connect(
-        registry
-            .root_for(ServiceScope::User)
-            .join("run/control.sock"),
-    )
-    .unwrap();
-    std::io::Write::write_all(
-        &mut control,
-        format!(
-            "{{\"op\":\"remove\",\"instance_id\":\"{}\"}}\n",
-            gamma.instance_id
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    let mut denied = Vec::new();
-    std::io::Read::read_to_end(&mut control, &mut denied).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&denied).unwrap()["error"],
-        "INSTANCE_REGISTRY_INVALID"
-    );
+    assert_raw_remove_denied(&registry, &gamma.instance_id).await;
     assert!(data_c.join("runtime/child.lease").exists());
     assert!(
         !command(&binary)
@@ -1317,84 +1336,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         .await,
         200
     );
-    let created_config = registry
-        .root_for(ServiceScope::User)
-        .join("instances/delta/compute.toml");
-    let created_data = root.path().join("delta-external-data");
-    let config_arg = created_config.strip_prefix("/").unwrap().to_str().unwrap();
-    let data_arg = created_data.strip_prefix("/").unwrap().to_str().unwrap();
-    let setup_args = [
-        "instance",
-        "setup",
-        "--name",
-        "delta",
-        "--config",
-        config_arg,
-        "--data-dir",
-        data_arg,
-        "--autostart=false",
-        "--start=false",
-    ];
-    let non_interactive = command(&binary)
-        .current_dir("/")
-        .args(setup_args)
-        .output()
-        .unwrap();
-    assert!(!non_interactive.status.success());
-    assert!(String::from_utf8_lossy(&non_interactive.stderr).contains("CONFIG_INVALID"));
-    assert!(!created_config.exists() && !created_data.exists());
-    let created = command(&binary)
-        .current_dir("/")
-        .args(setup_args)
-        .arg("--yes")
-        .output()
-        .unwrap();
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    assert!(String::from_utf8_lossy(&created.stdout).contains("INSTANCE_CREATED"));
-    let delta = registry
-        .list_scope(ServiceScope::User)
-        .unwrap()
-        .into_iter()
-        .find(|record| record.name.as_deref() == Some("delta"))
-        .unwrap();
-    assert!(!delta.autostart);
-    assert_eq!(
-        delta.data_path,
-        created_data.canonicalize().unwrap().to_string_lossy()
-    );
-    assert!(created_data.join("control.sqlite").exists());
-    assert!(!created_config.parent().unwrap().join("data").exists());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(
-            &successful(&binary, &["instances", "--json"]).stdout
-        )
-        .unwrap()["instances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["instance_id"] == delta.instance_id)
-            .unwrap()["state"],
-        "stopped"
-    );
-    successful(&binary, &["instance", "remove", "delta"]);
-    assert!(created_config.exists() && created_data.join("control.sqlite").exists());
-    assert_eq!(registry.list_scope(ServiceScope::User).unwrap().len(), 2);
-    let original_manifest = fs::read(&manifest).unwrap();
-    let mut manual_manifest = original_manifest.clone();
-    manual_manifest.extend_from_slice(b"\n# manual edit while daemon is running\n");
-    fs::write(&manifest, &manual_manifest).unwrap();
-    let conflicted_add = command(&binary)
-        .args(["instance", "add", "--config", config_c.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(!conflicted_add.status.success());
-    assert!(String::from_utf8_lossy(&conflicted_add.stderr).contains("INSTANCE_REGISTRY_INVALID"));
-    assert_eq!(fs::read(&manifest).unwrap(), manual_manifest);
-    fs::write(&manifest, original_manifest).unwrap();
+    assert_delta_instance_setup(&binary, &registry, root.path());
     assert_eq!(
         request_status(address, &host_a, "alpha-deployer", status).await,
         200
@@ -1423,7 +1365,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         &fs::read(data_b.join("runtime/extensions/local-files/provider.lease")).unwrap(),
     )
     .unwrap();
-    assert_eq!(beta_provider["pid"], beta_provider_pid);
+    assert_eq!(beta_provider["pgid"], beta_provider_pid);
     let (provider_status, provider_body) = request_http(
         address,
         "GET",
@@ -1444,7 +1386,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
     );
     let still_running_b: serde_json::Value =
         serde_json::from_slice(&fs::read(data_b.join("runtime/child.lease")).unwrap()).unwrap();
-    assert_eq!(still_running_b["pid"], lease_b["pid"]);
+    assert_eq!(still_running_b["pgid"], lease_b["pgid"]);
     assert!(process.child.try_wait().unwrap().is_none());
     let list_path = "/operator/api/instances";
     assert_eq!(
@@ -1500,7 +1442,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         assert!(tokio::time::Instant::now() < deadline, "A did not restart");
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    assert_ne!(restarted_a["pid"], lease_a["pid"]);
+    assert_ne!(restarted_a["pgid"], lease_a["pgid"]);
     assert_eq!(
         request_http(address, "POST", "127.0.0.1", "alpha-deployer", &start_a)
             .await
@@ -1562,48 +1504,51 @@ async fn one_daemon_starts_two_isolated_instance_children() {
     );
     let entries = registry.list_scope(ServiceScope::User).unwrap();
     assert!(entries.iter().all(|entry| entry.autostart));
-    let pty_config = root.path().join("pty.toml");
-    let pty_data = root.path().join("pty-data");
-    let before_pty = fs::read(&manifest).unwrap();
-    let cancelled = interactive_instance_setup(&binary, &pty_config, &pty_data, false).await;
-    assert!(!cancelled.status.success());
-    assert_eq!(fs::read(&manifest).unwrap(), before_pty);
-    assert!(!pty_config.exists() && !pty_data.exists());
-    let created = interactive_instance_setup(&binary, &pty_config, &pty_data, true).await;
-    assert!(
-        created.status.success(),
-        "{}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    let pty: PlatformConfig = toml::from_str(&fs::read_to_string(&pty_config).unwrap()).unwrap();
-    assert_eq!(pty.data.path, pty_data.canonicalize().unwrap());
-    let preview = String::from_utf8_lossy(&created.stdout);
-    assert!(preview.contains(&format!(
-        "config={}",
-        pty_config.canonicalize().unwrap().display()
-    )));
-    assert!(preview.contains(&format!("data_dir={}", pty.data.path.display())));
-    assert!(preview.contains("autostart=false start=false"));
-    assert!(pty_data.join("control.sqlite").exists());
-    assert!(
-        registry
-            .list_scope(ServiceScope::User)
-            .unwrap()
-            .iter()
-            .any(|entry| entry.name.as_deref() == Some("pty") && !entry.autostart)
-    );
+    #[cfg(unix)]
+    {
+        let pty_config = root.path().join("pty.toml");
+        let pty_data = root.path().join("pty-data");
+        let before_pty = fs::read(&manifest).unwrap();
+        let cancelled = interactive_instance_setup(&binary, &pty_config, &pty_data, false).await;
+        assert!(!cancelled.status.success());
+        assert_eq!(fs::read(&manifest).unwrap(), before_pty);
+        assert!(!pty_config.exists() && !pty_data.exists());
+        let created = interactive_instance_setup(&binary, &pty_config, &pty_data, true).await;
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let pty: PlatformConfig =
+            toml::from_str(&fs::read_to_string(&pty_config).unwrap()).unwrap();
+        assert_eq!(
+            pty.data.path,
+            common::canonicalize_local(&pty_data).unwrap()
+        );
+        let preview = String::from_utf8_lossy(&created.stdout);
+        assert!(preview.contains(&format!(
+            "config={}",
+            common::canonicalize_local(&pty_config).unwrap().display()
+        )));
+        assert!(preview.contains(&format!("data_dir={}", pty.data.path.display())));
+        assert!(preview.contains("autostart=false start=false"));
+        assert!(pty_data.join("control.sqlite").exists());
+        assert!(
+            registry
+                .list_scope(ServiceScope::User)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name.as_deref() == Some("pty") && !entry.autostart)
+        );
+    }
     let mut process = restart_two_instances_for_crash(process, &data_a, &data_b, address).await;
-    kill_process(
-        Pid::from_raw(process.child.id() as i32).unwrap(),
-        Signal::KILL,
-    )
-    .unwrap();
+    common::force_kill_pid(process.child.id());
     assert!(!process.child.wait().unwrap().success());
     assert!(data_b.join("runtime/child.lease").exists());
     let mut manifest_value: toml::Value =
         toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
     let registrations = manifest_value["instances"].as_array_mut().unwrap();
-    let alpha_config = config_a.canonicalize().unwrap();
+    let alpha_config = common::canonicalize_local(&config_a).unwrap();
     let alpha_registration = registrations
         .iter_mut()
         .find(|entry| entry["config"].as_str() == alpha_config.to_str())
@@ -1622,7 +1567,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
     );
     let recovered_b: serde_json::Value =
         serde_json::from_slice(&fs::read(data_b.join("runtime/child.lease")).unwrap()).unwrap();
-    assert_ne!(recovered_b["pid"], still_running_b["pid"]);
+    assert_ne!(recovered_b["pgid"], still_running_b["pgid"]);
     let (provider_status, provider_body) = request_http(
         address,
         "GET",
@@ -1637,7 +1582,7 @@ async fn one_daemon_starts_two_isolated_instance_children() {
         &fs::read(data_b.join("runtime/extensions/local-files/provider.lease")).unwrap(),
     )
     .unwrap();
-    assert_ne!(recovered_provider["pid"], beta_provider_pid);
+    assert_ne!(recovered_provider["pgid"], beta_provider_pid);
     assert!(!data_a.join("runtime/child.lease").exists());
     recovered.stop().await;
     let gateway_storage = registry
@@ -1747,7 +1692,7 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
     fs::write(&key, "AKIAEXAMPLEKEYID01").unwrap();
     fs::write(&secret, "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY").unwrap();
     for path in [&key, &secret] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        common::set_private_file(path);
     }
     let admin_token = root.path().join("admin.token");
     let deployer_token = root.path().join("deployer.token");
@@ -1755,9 +1700,9 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
     fs::write(&admin_token, b"single-binary-admin\n").unwrap();
     fs::write(&deployer_token, b"single-binary-deployer\n").unwrap();
     fs::write(&read_only_token, b"single-binary-read-only\n").unwrap();
-    fs::set_permissions(&admin_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&deployer_token, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&read_only_token, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&admin_token);
+    common::set_private_file(&deployer_token);
+    common::set_private_file(&read_only_token);
     let mut config = PlatformConfig::local_test_config();
     config.auth.deployer_auth = SecretReference {
         env: None,
@@ -1796,7 +1741,7 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
         ),
     )
     .unwrap();
-    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&manifest);
     let package = ocd_root
         .join("cache/packages")
         .join(embedded_payload_sha256());
@@ -1806,9 +1751,9 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
     let log = root.path().join("stderr.log");
     let mut process = Process::spawn(&binary, &data, &log);
     process.ready(address).await;
-    assert!(package.join("workerd").is_file());
+    assert!(package.join(common::exe_name("workerd")).is_file());
     assert!(package.join("runtime/dist/manifest.json").is_file());
-    let modified = fs::metadata(package.join("workerd"))
+    let modified = fs::metadata(package.join(common::exe_name("workerd")))
         .unwrap()
         .modified()
         .unwrap();
@@ -1825,14 +1770,14 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
     let mut process = Process::spawn(&binary, &data, &log);
     process.ready(address).await;
     assert_eq!(
-        fs::metadata(package.join("workerd"))
+        fs::metadata(package.join(common::exe_name("workerd")))
             .unwrap()
             .modified()
             .unwrap(),
         modified
     );
     assert_eq!(fs::read(data.join("keys/master.key")).unwrap(), master_key);
-    // Leave the authenticated child orphan for the next production startup to recover.
+    // Leave the child orphan for the next production startup to recover.
     process.child.kill().unwrap();
     process.child.wait().unwrap();
     let mut recovered = Process::spawn(&binary, &data, &log);
@@ -1852,7 +1797,7 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
     observability_db
         .execute(
             "UPDATE observability_identity SET instance_id=?1 WHERE singleton=1",
-            [open_compute_core::InstanceId::generate().to_string()],
+            [open_compute_core::InstanceId::generate()],
         )
         .unwrap();
     drop(observability_db);
@@ -1869,7 +1814,7 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(ready_request(address).await.unwrap());
+    assert!(health_request(address, "/health/ready").await.unwrap());
     rejected.stop().await;
     rusqlite::Connection::open(&observability_path)
         .unwrap()
@@ -1879,34 +1824,49 @@ async fn single_file_first_start_restart_orphan_recovery_and_corruption_failure(
         )
         .unwrap();
     let asset = package.join("runtime/config.capnp");
-    fs::set_permissions(&asset, fs::Permissions::from_mode(0o600)).unwrap();
+    common::set_private_file(&asset);
     fs::write(&asset, "corrupt").unwrap();
     let failed_log = root.path().join("failed-startup.log");
     let mut failed_instance = Process::spawn(&binary, &data, &failed_log);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = failed_instance.child.try_wait().unwrap() {
-            break status;
+    loop {
+        assert!(
+            failed_instance.child.try_wait().unwrap().is_none(),
+            "failed-instance daemon exited: {}",
+            fs::read_to_string(&failed_log).unwrap_or_default()
+        );
+        // Wait for the daemon to own its scope before an offline CLI lock probe can race it.
+        if let Ok(Ok(true)) = tokio::time::timeout(
+            Duration::from_secs(1),
+            health_request(address, "/health/live"),
+        )
+        .await
+        {
+            let output = command(&binary)
+                .args(["instances", "--json"])
+                .output()
+                .unwrap();
+            if output.status.success()
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                && value["instances"].as_array().is_some_and(|instances| {
+                    instances.len() == 1
+                        && instances[0]["state"] == "failed"
+                        && instances[0]["error"] == "RUNTIME_UNAVAILABLE"
+                })
+            {
+                break;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "corrupt shared package did not fail startup"
+            "corrupt config was not rejected: {}",
+            fs::read_to_string(&failed_log).unwrap_or_default()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-    assert!(!status.success());
-    assert!(
-        fs::read_to_string(&failed_log)
-            .unwrap_or_default()
-            .contains("RUNTIME_INVALID"),
-        "corrupt shared package must report RUNTIME_INVALID"
-    );
-    assert!(!ready_request(address).await.unwrap_or(false));
-    assert_eq!(
-        fs::read(&asset).unwrap(),
-        b"corrupt",
-        "corrupt cache must not be repaired silently"
-    );
+    }
+    assert!(!health_request(address, "/health/ready").await.unwrap());
+    failed_instance.stop().await;
+    assert_eq!(fs::read(&asset).unwrap(), b"corrupt");
     assert_eq!(fs::read_dir(package.parent().unwrap()).unwrap().count(), 1);
     assert!(!data.join("runtime/packages").exists());
     let mut keys = mock.keys();

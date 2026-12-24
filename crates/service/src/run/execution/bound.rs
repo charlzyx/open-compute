@@ -13,15 +13,32 @@ pub(super) struct BoundPlatform {
     pub(super) images: Arc<ImageBindingService>,
     pub(super) browser: Option<Arc<crate::browser::BrowserService>>,
     pub(super) document_parser: Arc<DocumentParserBindingService>,
-    pub(super) generation_auth: GenerationAuthRegistry,
-    pub(super) binding_generation_auth: GenerationAuthRegistry,
-    pub(super) observability_generation_auth: GenerationAuthRegistry,
-    pub(super) runtime_source_listener: tokio::net::TcpListener,
+    #[cfg(unix)]
+    pub(super) runtime_source_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
+    pub(super) runtime_source_addr: std::path::PathBuf,
+    #[cfg(unix)]
+    pub(super) binding_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
+    pub(super) binding_backend_addr: std::path::PathBuf,
+    #[cfg(unix)]
+    pub(super) observability_backend_listener: http::PrivateUnixListener,
+    #[cfg(unix)]
+    pub(super) observability_backend_addr: std::path::PathBuf,
+    #[cfg(windows)]
+    pub(super) runtime_source_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
     pub(super) runtime_source_addr: SocketAddr,
-    pub(super) binding_backend_listener: tokio::net::TcpListener,
+    #[cfg(windows)]
+    pub(super) binding_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
     pub(super) binding_backend_addr: SocketAddr,
-    pub(super) observability_backend_listener: tokio::net::TcpListener,
+    #[cfg(windows)]
+    pub(super) observability_backend_listener: http::LoopbackMtlsListener,
+    #[cfg(windows)]
     pub(super) observability_backend_addr: SocketAddr,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<open_compute_runtime::mtls::GenerationMtls>,
     pub(super) compiler: StaticConfigCompiler,
     pub(super) store: ArtifactStore,
     pub(super) package: open_compute_runtime::RuntimePackage,
@@ -40,7 +57,6 @@ pub(super) struct BoundPlatform {
     pub(super) d1_backend: Arc<D1BindingService>,
     pub(super) binding_executor: Arc<SqliteKvBindingExecutor>,
     pub(super) binding_ai_search: Arc<AiSearchBindingService>,
-    pub(super) dashboard_dispatch: Arc<RwLock<Option<crate::dashboard::DashboardDispatch>>>,
     pub(super) state: HttpState,
     pub(super) instance_id: InstanceId,
     pub(super) shared_routes: http::SharedRoutes,
@@ -48,10 +64,10 @@ pub(super) struct BoundPlatform {
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) scheduler_shutdown_tx: watch::Sender<bool>,
     pub(super) scheduler_shutdown_rx: watch::Receiver<bool>,
-    pub(super) control_descriptor: crate::instance_control::GenerationDescriptor,
+    pub(super) control_descriptor: Option<crate::instance_control::GenerationDescriptor>,
     pub(super) control_update_tx:
-        mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>,
-    pub(super) control_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
+        Option<mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>>,
+    pub(super) control_task: Option<tokio::task::JoinHandle<Result<(), PlatformError>>>,
     pub(super) maintenance_task: tokio::task::JoinHandle<Result<(), PlatformError>>,
 }
 
@@ -69,15 +85,14 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         images,
         browser,
         document_parser,
-        generation_auth,
-        binding_generation_auth,
-        observability_generation_auth,
         runtime_source_listener,
         runtime_source_addr,
         binding_backend_listener,
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         store,
         package,
@@ -96,7 +111,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         d1_backend,
         binding_executor,
         binding_ai_search,
-        dashboard_dispatch,
         state,
         instance_id,
         shared_routes,
@@ -137,35 +151,21 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             package,
             runtime_config: loaded.config.runtime.clone(),
             durable_objects: loaded.config.durable_objects.clone(),
-            services: [
-                (
-                    generation_auth.clone(),
-                    ExternalServiceAddress::loopback("runtime-source", runtime_source_addr)?,
-                ),
-                (
-                    binding_generation_auth.clone(),
-                    ExternalServiceAddress::loopback("binding-backend", binding_backend_addr)?,
-                ),
-                (
-                    observability_generation_auth.clone(),
-                    ExternalServiceAddress::loopback(
-                        "observability-backend",
-                        observability_backend_addr,
-                    )?,
-                ),
-            ],
+            services: callback_services(
+                &runtime_source_addr,
+                &binding_backend_addr,
+                &observability_backend_addr,
+            )?,
             broker: host_extension_broker.clone(),
             serial: tokio::sync::Mutex::new(()),
         },
     )?;
     let mut shutdown_source = shutdown_rx.clone();
-    let source_auth = generation_auth.clone();
     let source_containers = state.container_service().cloned();
     let runtime_source_task = tokio::spawn(async move {
         serve_runtime_source(
             runtime_source_listener,
             runtime_source,
-            source_auth,
             source_containers,
             async move {
                 let _ = shutdown_source.changed().await;
@@ -175,7 +175,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     });
     let mut shutdown_binding = shutdown_rx.clone();
     let binding_storage = storage.clone();
-    let binding_auth = binding_generation_auth.clone();
     let binding_metrics = metrics.clone();
     let binding_do_config = loaded.config.durable_objects.clone();
     let binding_queue_config = loaded.config.queues.clone();
@@ -200,7 +199,6 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         serve_binding_backend_with_ai_search_and_snapshot_pins(
             binding_backend_listener,
             binding_storage,
-            binding_auth,
             resource_pins,
             binding_executor,
             Some(binding_metrics),
@@ -227,12 +225,10 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     });
     let mut shutdown_observability = shutdown_rx.clone();
     let observability_backend_service = observability.clone();
-    let observability_backend_auth = observability_generation_auth.clone();
     let observability_backend_task = tokio::spawn(async move {
         serve_observability_backend(
             observability_backend_listener,
             observability_backend_service,
-            observability_backend_auth,
             async move {
                 let _ = shutdown_observability.changed().await;
             },
@@ -243,6 +239,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
     let broker = host_extension_broker.clone();
     let broker_shutdown = shutdown_rx.clone();
     let host_extension_broker_task = tokio::spawn(async move { broker.run(broker_shutdown).await });
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new_with_host_extension_broker(
         WorkerdSupervisorOptions {
             runtime,
@@ -252,63 +249,65 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
             jitter: Arc::new(OsJitter),
             lease_path: Some(runtime_lease_path),
         },
-        vec![
-            ExternalServiceAddress::loopback("runtime-source", runtime_source_addr)?,
-            ExternalServiceAddress::loopback("binding-backend", binding_backend_addr)?,
-            ExternalServiceAddress::loopback("observability-backend", observability_backend_addr)?,
-        ],
+        callback_services(
+            &runtime_source_addr,
+            &binding_backend_addr,
+            &observability_backend_addr,
+        )?
+        .to_vec(),
         vec![DirectoryServicePath::local(
             "do-storage",
             &durable_object_storage,
         )?],
-        vec![
-            generation_auth,
-            binding_generation_auth,
-            observability_generation_auth,
-        ],
         host_extension_socket_registry,
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: loaded.config.runtime.clone(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(runtime_lease_path),
+        },
+        callback_services(
+            &runtime_source_addr,
+            &binding_backend_addr,
+            &observability_backend_addr,
+        )?
+        .to_vec(),
+        vec![DirectoryServicePath::local(
+            "do-storage",
+            &durable_object_storage,
+        )?],
+        Some(host_extension_socket_registry),
+        mtls,
     ));
     *supervisor_handle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(supervisor.clone());
-    supervisor.start();
+    let daemon_shutdown = opts.shutdown.clone().ok_or_else(|| {
+        PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "instance shutdown channel is missing",
+        )
+    })?;
+    if !*daemon_shutdown.borrow() {
+        supervisor.start();
+    }
     record(&opts, "supervisor");
     metrics.inc_start(StartResult::Success, StartStage::Supervisor);
-    if loaded.config.dashboard.enabled {
-        let bootstrap_storage = storage.clone();
-        let bootstrap_store = store.clone();
-        let bootstrap_transport = transport.clone();
-        let bootstrap_account = storage.identity().instance_id;
-        let bootstrap_limits = bundle_limits;
-        let bootstrap_supervisor = supervisor.clone();
-        let bootstrap_slot = dashboard_dispatch.clone();
-        tokio::spawn(async move {
-            if !wait_for_supervisor_running(&bootstrap_supervisor, Duration::from_secs(120)).await {
-                tracing::error!("dashboard bootstrap timed out waiting for workerd readiness");
-                return;
-            }
-            match bootstrap_dashboard(
-                bootstrap_storage,
-                bootstrap_store,
-                bootstrap_transport,
-                bootstrap_account,
-                bootstrap_limits,
-            )
-            .await
-            {
-                Ok(dispatch) => {
-                    *bootstrap_slot.write().await = Some(dispatch);
-                }
-                Err(error) => {
-                    tracing::error!(code = error.code().as_str(), "dashboard bootstrap failed");
-                }
-            }
-        });
-    }
     let scheduler_task = Some(tokio::spawn(async move {
         scheduler_service.run(scheduler_shutdown_rx).await
     }));
 
+    let (fatal_tx, fatal_rx) = if opts.stop_on_instance_error {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let supervisor_watch = spawn_supervisor_watch(SupervisorWatch {
         receiver: supervisor.subscribe(),
         health: health.clone(),
@@ -323,14 +322,9 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         supervisor: supervisor.clone(),
         control_update_tx,
         daemon_status,
+        fatal_tx,
     });
 
-    let daemon_shutdown = opts.shutdown.clone().ok_or_else(|| {
-        PlatformError::new(
-            ErrorCode::ConfigInvalid,
-            "instance shutdown channel is missing",
-        )
-    })?;
     let run_err = wait_instance_and_servers(
         &health,
         &supervisor,
@@ -338,6 +332,7 @@ pub(super) async fn run(platform: BoundPlatform) -> Result<(), PlatformError> {
         browser,
         daemon_shutdown,
         shutdown_rx,
+        fatal_rx,
         route_lease,
         shutdown_tx,
         scheduler_shutdown_tx,
@@ -368,11 +363,12 @@ struct SupervisorWatch {
     version_pins: VersionPins,
     images: Arc<ImageBindingService>,
     browser: Option<Arc<crate::browser::BrowserService>>,
-    descriptor: crate::instance_control::GenerationDescriptor,
+    descriptor: Option<crate::instance_control::GenerationDescriptor>,
     diagnostics_root: std::path::PathBuf,
     supervisor: Arc<WorkerdSupervisor>,
-    control_update_tx: mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>,
+    control_update_tx: Option<mpsc::UnboundedSender<crate::instance_control::GenerationDescriptor>>,
     daemon_status: Option<(daemon_control::DaemonApi, InstanceId)>,
+    fatal_tx: Option<tokio::sync::oneshot::Sender<PlatformError>>,
 }
 
 fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle<()> {
@@ -484,20 +480,30 @@ fn spawn_supervisor_watch(mut watch: SupervisorWatch) -> tokio::task::JoinHandle
                     _ => {}
                 }
             }
-            let mut descriptor = watch.descriptor.clone();
-            descriptor.readiness = match snapshot.state {
-                SupervisorState::Running => "ready",
-                SupervisorState::BackingOff => "degraded",
-                SupervisorState::Failed => "failed",
-                _ => "starting",
+            if let (Some(base), Some(tx)) = (&watch.descriptor, &watch.control_update_tx) {
+                let mut descriptor = base.clone();
+                descriptor.readiness = match snapshot.state {
+                    SupervisorState::Running => "ready",
+                    SupervisorState::BackingOff => "degraded",
+                    SupervisorState::Failed => "failed",
+                    _ => "starting",
+                }
+                .to_owned();
+                descriptor.published_at = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+                    .unwrap_or(u64::MAX);
+                let _ = tx.send(descriptor);
             }
-            .to_owned();
-            descriptor.published_at = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-                .unwrap_or(u64::MAX);
-            let _ = watch.control_update_tx.send(descriptor);
+            if snapshot.state == SupervisorState::Failed
+                && let Some(tx) = watch.fatal_tx.take()
+            {
+                let _ = tx.send(PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "runtime supervisor failed after exhausting retries",
+                ));
+            }
             if watch.receiver.changed().await.is_err() {
                 break;
             }
@@ -512,4 +518,42 @@ fn artifact_api(
 ) -> Result<Arc<crate::artifact_api::ArtifactApiState>, PlatformError> {
     crate::artifact_api::ArtifactApiState::new(Arc::clone(storage), config.clone(), requests)
         .map(Arc::new)
+}
+
+#[cfg(unix)]
+fn callback_services(
+    runtime_source_addr: &std::path::Path,
+    binding_backend_addr: &std::path::Path,
+    observability_backend_addr: &std::path::Path,
+) -> Result<[ExternalServiceAddress; 3], PlatformError> {
+    Ok([
+        ExternalServiceAddress::unix("runtime-source", runtime_source_addr)?,
+        ExternalServiceAddress::unix("binding-backend", binding_backend_addr)?,
+        ExternalServiceAddress::unix("observability-backend", observability_backend_addr)?,
+    ])
+}
+
+#[cfg(windows)]
+fn callback_services(
+    runtime_source_addr: &SocketAddr,
+    binding_backend_addr: &SocketAddr,
+    observability_backend_addr: &SocketAddr,
+) -> Result<[ExternalServiceAddress; 3], PlatformError> {
+    Ok([
+        ExternalServiceAddress::loopback_https(
+            "runtime-source",
+            *runtime_source_addr,
+            open_compute_runtime::mtls::RUNTIME_SOURCE_DNS_SAN,
+        )?,
+        ExternalServiceAddress::loopback_https(
+            "binding-backend",
+            *binding_backend_addr,
+            open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
+        )?,
+        ExternalServiceAddress::loopback_https(
+            "observability-backend",
+            *observability_backend_addr,
+            open_compute_runtime::mtls::OBSERVABILITY_BACKEND_DNS_SAN,
+        )?,
+    ])
 }

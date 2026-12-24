@@ -2,25 +2,19 @@
 
 use open_compute_core::{ErrorCode, Redactor};
 use open_compute_document_parser::MAX_OUTPUT_FRAME_BYTES;
-use open_compute_runtime::{
-    HostProcessLease, HostProcessSpec, VerifiedLaunchImage, run_host_process,
-};
+use open_compute_runtime::{HostProcessSpec, VerifiedLaunchImage, run_host_process};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "parser execution limits stay explicit"
-)]
 pub(super) async fn run_parser_child(
     executable: &VerifiedLaunchImage,
-    executable_sha256: &str,
     tmp_root: &Path,
     frame: Vec<u8>,
     deadline: Duration,
@@ -31,7 +25,6 @@ pub(super) async fn run_parser_child(
     let working_dir = ParserWorkingDirectory::create(tmp_root)?;
     let result = run_parser_image(
         executable,
-        executable_sha256,
         frame,
         deadline,
         max_stderr,
@@ -69,7 +62,7 @@ impl ParserWorkingDirectory {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ParserFailureKind {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Spawn,
     InputIo,
     OutputIo,
@@ -82,7 +75,7 @@ pub(super) enum ParserFailureKind {
 impl ParserFailureKind {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Spawn => "spawn",
             Self::InputIo => "input_io",
             Self::OutputIo => "output_io",
@@ -124,7 +117,7 @@ impl ParserChildFailure {
         Self {
             kind,
             exit_code: status.and_then(ExitStatus::code),
-            signal: status.and_then(ExitStatusExt::signal),
+            signal: status.copied().and_then(exit_status_signal),
             stdout_bytes: output.stdout.len(),
             stderr_bytes: output.stderr.len(),
             stderr_sha256: (!output.stderr.is_empty())
@@ -132,17 +125,17 @@ impl ParserChildFailure {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn kind(&self) -> ParserFailureKind {
         self.kind
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn signal(&self) -> Option<i32> {
         self.signal
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) const fn exit_code(&self) -> Option<i32> {
         self.exit_code
     }
@@ -156,13 +149,13 @@ impl ParserChildFailure {
             ParserFailureKind::InputIo | ParserFailureKind::OutputIo => {
                 ErrorCode::DocumentUnavailable
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             ParserFailureKind::Spawn => ErrorCode::DocumentUnavailable,
         }
     }
 
     fn report(&self) {
-        let stderr_sha256 = self.stderr_sha256.map(hex::encode).unwrap_or_default();
+        let stderr_sha256 = self.stderr_sha256.map_or_default(hex::encode);
         tracing::warn!(
             failure = self.kind.as_str(),
             exit_code = ?self.exit_code,
@@ -175,19 +168,26 @@ impl ParserChildFailure {
     }
 }
 
+fn exit_status_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        ExitStatusExt::signal(&status)
+    }
+    #[cfg(windows)]
+    {
+        let _ = status;
+        None
+    }
+}
+
 #[derive(Debug)]
 struct CapturedOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "parser execution limits stay explicit"
-)]
 async fn run_parser_image(
     executable: &VerifiedLaunchImage,
-    executable_sha256: &str,
     frame: Vec<u8>,
     deadline: Duration,
     max_stderr: usize,
@@ -226,7 +226,7 @@ async fn run_parser_image(
                 ),
                 (
                     OsString::from("LLVM_PROFILE_FILE"),
-                    OsString::from("/dev/null"),
+                    OsString::from(if cfg!(windows) { "NUL" } else { "/dev/null" }),
                 ),
             ],
             working_directory: working_dir.to_owned(),
@@ -235,9 +235,12 @@ async fn run_parser_image(
             max_stdout: MAX_OUTPUT_FRAME_BYTES,
             max_stderr,
             redactor: Redactor::new(),
-            lease: Some(HostProcessLease {
-                path: working_dir.join("child.lease"),
-                binary_sha256: executable_sha256.to_owned(),
+            lease: Some(working_dir.join("child.lease")),
+            #[cfg(windows)]
+            limits: Some(open_compute_host::ResourceLimits {
+                max_memory_bytes: (max_address_space_bytes > 0)
+                    .then(|| usize::try_from(max_address_space_bytes).unwrap_or(usize::MAX)),
+                max_cpu_seconds: (max_cpu_seconds > 0).then_some(max_cpu_seconds),
             }),
         },
     )
@@ -270,7 +273,7 @@ async fn run_parser_image(
     Ok(captured.stdout)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn run_parser_child_inner(
     executable: &Path,
     frame: Vec<u8>,
@@ -280,13 +283,10 @@ pub(super) async fn run_parser_child_inner(
     max_cpu_seconds: u64,
     working_dir: &Path,
 ) -> Result<Vec<u8>, ParserChildFailure> {
-    let mut file =
+    let file =
         File::open(executable).map_err(|_| ParserChildFailure::empty(ParserFailureKind::Spawn))?;
-    let digest = super::digest_executable(&mut file)
-        .map_err(|_| ParserChildFailure::empty(ParserFailureKind::Spawn))?;
     run_parser_image(
         &VerifiedLaunchImage::from_verified_file(file),
-        &digest,
         frame,
         deadline,
         max_stderr,
@@ -297,7 +297,7 @@ pub(super) async fn run_parser_child_inner(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) async fn run_parser_child_path(
     executable: &Path,
     frame: Vec<u8>,

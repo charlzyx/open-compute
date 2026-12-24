@@ -4,10 +4,11 @@ use crate::instance_registry::ServiceScope;
 use open_compute_core::{ErrorCode, PlatformError};
 use open_compute_storage::fs::{atomic_write, ensure_dir_secure};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Validated non-root user selected by a privileged system setup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,35 +21,54 @@ pub struct SystemServiceUser {
     pub gid: u32,
 }
 
-/// Resolve and validate the original non-root caller of `sudo ocd ...`.
+/// Resolve and validate the original non-root caller of `sudo ocd ...` (Unix)
+/// or elevated Windows administrator context for system service setup.
 pub fn system_service_user() -> Result<SystemServiceUser, PlatformError> {
-    #[cfg(any(test, feature = "test-support"))]
-    if std::env::var_os("SUDO_USER").is_none() {
-        let name = std::env::var("USER").unwrap_or_else(|_| "test-user".to_owned());
-        return Ok(SystemServiceUser {
-            name,
-            uid: rustix::process::getuid().as_raw(),
-            gid: rustix::process::getgid().as_raw(),
-        });
+    #[cfg(unix)]
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        if std::env::var_os("SUDO_USER").is_none() {
+            let name = std::env::var("USER").unwrap_or_else(|_| "test-user".to_owned());
+            return Ok(SystemServiceUser {
+                name,
+                uid: rustix::process::getuid().as_raw(),
+                gid: rustix::process::getgid().as_raw(),
+            });
+        }
+        let name = std::env::var("SUDO_USER").unwrap_or_default();
+        let uid = parse_sudo_id("SUDO_UID")?;
+        let gid = parse_sudo_id("SUDO_GID")?;
+        if name.is_empty() || name == "root" || uid == 0 || gid == 0 {
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "system setup requires `sudo` from the non-root user that will run ocd",
+            ));
+        }
+        let actual_uid = lookup_user_id(&name, "-u")?;
+        let actual_gid = lookup_user_id(&name, "-g")?;
+        if actual_uid != uid || actual_gid != gid {
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "sudo service-user identity does not match the local user database",
+            ));
+        }
+        Ok(SystemServiceUser { name, uid, gid })
     }
-    let name = std::env::var("SUDO_USER").unwrap_or_default();
-    let uid = parse_sudo_id("SUDO_UID")?;
-    let gid = parse_sudo_id("SUDO_GID")?;
-    if name.is_empty() || name == "root" || uid == 0 || gid == 0 {
-        return Err(PlatformError::new(
-            ErrorCode::PathInvalid,
-            "system setup requires `sudo` from the non-root user that will run ocd",
-        ));
+    #[cfg(windows)]
+    {
+        #[cfg(not(any(test, feature = "test-support")))]
+        if !open_compute_host::is_elevated().unwrap_or(false) {
+            return Err(PlatformError::new(
+                ErrorCode::PathInvalid,
+                "system setup requires an elevated Administrator terminal",
+            ));
+        }
+        Ok(SystemServiceUser {
+            name: windows::SYSTEM_SERVICE_ACCOUNT.to_owned(),
+            uid: 0,
+            gid: 0,
+        })
     }
-    let actual_uid = lookup_user_id(&name, "-u")?;
-    let actual_gid = lookup_user_id(&name, "-g")?;
-    if actual_uid != uid || actual_gid != gid {
-        return Err(PlatformError::new(
-            ErrorCode::PathInvalid,
-            "sudo service-user identity does not match the local user database",
-        ));
-    }
-    Ok(SystemServiceUser { name, uid, gid })
 }
 
 /// Operations required to install and drive one scoped daemon service.
@@ -74,10 +94,17 @@ pub trait ServiceManager: Send + Sync {
     fn is_active(&self, scope: ServiceScope) -> Result<bool, PlatformError>;
     /// Render recent logs for the service.
     fn logs(&self, scope: ServiceScope, follow: bool) -> Result<String, PlatformError>;
-    /// Whether this test-only adapter does not launch an actual daemon.
-    #[cfg(any(test, feature = "test-support"))]
-    fn is_test_stub(&self) -> bool {
-        false
+    /// Stream service logs to `out`.
+    fn stream_logs(
+        &self,
+        scope: ServiceScope,
+        follow: bool,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(), PlatformError> {
+        let output = self.logs(scope, follow)?;
+        write!(out, "{output}").map_err(|_| {
+            PlatformError::new(ErrorCode::ConfigInvalid, "failed to write command output")
+        })
     }
 }
 
@@ -92,7 +119,11 @@ pub fn host_service_manager() -> Arc<dyn ServiceManager> {
     {
         Arc::new(LaunchdManager::default())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(windows::WindowsServiceManager)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         Arc::new(UnsupportedManager)
     }
@@ -100,10 +131,10 @@ pub fn host_service_manager() -> Arc<dyn ServiceManager> {
 
 /// Placeholder for unsupported hosts.
 #[derive(Debug, Default)]
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 struct UnsupportedManager;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 impl ServiceManager for UnsupportedManager {
     fn install(&self, _: ServiceScope, _: Option<&str>, _: &Path) -> Result<(), PlatformError> {
         unsupported()
@@ -126,24 +157,27 @@ impl ServiceManager for UnsupportedManager {
     fn is_active(&self, _: ServiceScope) -> Result<bool, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::PlatformUnavailable,
-            "managed services are only supported on Linux systemd and macOS launchd",
+            "managed services are only supported on Linux systemd, macOS launchd, and Windows SCM/Task Scheduler",
         ))
     }
     fn logs(&self, _: ServiceScope, _: bool) -> Result<String, PlatformError> {
         Err(PlatformError::new(
             ErrorCode::PlatformUnavailable,
-            "managed services are only supported on Linux systemd and macOS launchd",
+            "managed services are only supported on Linux systemd, macOS launchd, and Windows SCM/Task Scheduler",
         ))
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn unsupported() -> Result<(), PlatformError> {
     Err(PlatformError::new(
         ErrorCode::PlatformUnavailable,
-        "managed services are only supported on Linux systemd and macOS launchd",
+        "managed services are only supported on Linux systemd, macOS launchd, and Windows SCM/Task Scheduler",
     ))
 }
+
+#[cfg(windows)]
+mod windows;
 
 const SERVICE_LABEL: &str = "dev.open-compute.ocd";
 
@@ -170,11 +204,12 @@ pub fn render_systemd_unit(
     ))
 }
 
-/// Render the one launchd plist for a scope.
+/// Render the one launchd plist for a scope; stdout and stderr append to `log_path`.
 pub fn render_launchd_plist(
     scope: ServiceScope,
     service_user: Option<&str>,
     ocd_path: &Path,
+    log_path: &Path,
 ) -> Result<String, PlatformError> {
     let user = match scope {
         ServiceScope::System => format!(
@@ -212,11 +247,16 @@ pub fn render_launchd_plist(
   <integer>2</integer>
   <key>ExitTimeOut</key>
   <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
 </dict>
 </plist>
 "#,
         label = SERVICE_LABEL,
         ocd = xml_escape(&ocd_path.to_string_lossy()),
+        log = xml_escape(&log_path.to_string_lossy()),
     ))
 }
 
@@ -309,26 +349,16 @@ impl ServiceManager for SystemdManager {
     }
 
     fn logs(&self, scope: ServiceScope, follow: bool) -> Result<String, PlatformError> {
+        let mut command = journalctl_command(scope, follow);
         if follow {
-            return Err(PlatformError::new(
+            return Err(exec_failed(&mut command, "failed to invoke journalctl"));
+        }
+        let output = command.output().map_err(|_| {
+            PlatformError::new(
                 ErrorCode::PlatformUnavailable,
-                "log follow is not supported in this build path",
-            ));
-        }
-        let unit = unit_name();
-        let mut command = Command::new("journalctl");
-        if matches!(scope, ServiceScope::User) {
-            command.arg("--user");
-        }
-        let output = command
-            .args(["--no-pager", "-u", unit, "-n", "100"])
-            .output()
-            .map_err(|_| {
-                PlatformError::new(
-                    ErrorCode::PlatformUnavailable,
-                    "failed to invoke journalctl",
-                )
-            })?;
+                "failed to invoke journalctl",
+            )
+        })?;
         if !output.status.success() {
             return Err(PlatformError::new(
                 ErrorCode::PlatformUnavailable,
@@ -369,7 +399,7 @@ impl ServiceManager for LaunchdManager {
         ocd_path: &Path,
     ) -> Result<(), PlatformError> {
         let path = self.plist_path(scope)?;
-        let body = render_launchd_plist(scope, service_user, ocd_path)?;
+        let body = render_launchd_plist(scope, service_user, ocd_path, &self.log_path(scope)?)?;
         install_definition(&path, body.as_bytes())
     }
 
@@ -377,59 +407,113 @@ impl ServiceManager for LaunchdManager {
         if self.plist_root.is_some() {
             return Ok(());
         }
-        if launchctl_output(&[
-            "print",
-            &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
-        ])
-        .is_ok_and(|output| output.status.success())
+        #[cfg(unix)]
         {
-            return Ok(());
+            if launchctl_output(&[
+                "print",
+                &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
+            ])
+            .is_ok_and(|output| output.status.success())
+            {
+                return Ok(());
+            }
+            let path = self.plist_path(scope)?;
+            launchctl(&["bootstrap", &launch_domain(scope), &path.to_string_lossy()])
         }
-        let path = self.plist_path(scope)?;
-        launchctl(&["bootstrap", &launch_domain(scope), &path.to_string_lossy()])
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "launchd is unavailable on this platform",
+            ))
+        }
     }
 
     fn start(&self, scope: ServiceScope) -> Result<(), PlatformError> {
         if self.plist_root.is_some() {
             return Ok(());
         }
-        let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
-        if !launchctl_output(&["print", &target]).is_ok_and(|output| output.status.success()) {
-            let path = self.plist_path(scope)?;
-            launchctl(&["bootstrap", &launch_domain(scope), &path.to_string_lossy()])?;
+        #[cfg(unix)]
+        {
+            let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
+            if !launchctl_output(&["print", &target]).is_ok_and(|output| output.status.success()) {
+                let path = self.plist_path(scope)?;
+                launchctl(&["bootstrap", &launch_domain(scope), &path.to_string_lossy()])?;
+            }
+            launchctl(&["kickstart", &target])
         }
-        launchctl(&["kickstart", &target])
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "launchd is unavailable on this platform",
+            ))
+        }
     }
 
     fn stop(&self, scope: ServiceScope) -> Result<(), PlatformError> {
         if self.plist_root.is_some() {
             return Ok(());
         }
-        launchctl(&[
-            "bootout",
-            &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
-        ])
+        #[cfg(unix)]
+        {
+            launchctl(&[
+                "bootout",
+                &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
+            ])
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "launchd is unavailable on this platform",
+            ))
+        }
     }
 
     fn restart(&self, scope: ServiceScope) -> Result<(), PlatformError> {
         if self.plist_root.is_some() {
             return Ok(());
         }
-        launchctl(&[
-            "kickstart",
-            "-k",
-            &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
-        ])
+        #[cfg(unix)]
+        {
+            launchctl(&[
+                "kickstart",
+                "-k",
+                &format!("{}/{}", launch_domain(scope), SERVICE_LABEL),
+            ])
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "launchd is unavailable on this platform",
+            ))
+        }
     }
 
     fn uninstall(&self, scope: ServiceScope) -> Result<(), PlatformError> {
         let path = self.plist_path(scope)?;
         if self.plist_root.is_none() {
-            let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
-            if let Ok(output) = launchctl_output(&["print", &target])
-                && output.status.success()
+            #[cfg(unix)]
             {
-                launchctl(&["bootout", &target])?;
+                let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
+                if let Ok(output) = launchctl_output(&["print", &target])
+                    && output.status.success()
+                {
+                    launchctl(&["bootout", &target])?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(PlatformError::new(
+                    ErrorCode::ConfigInvalid,
+                    "launchd is unavailable on this platform",
+                ));
             }
         }
         if path.exists() {
@@ -447,22 +531,47 @@ impl ServiceManager for LaunchdManager {
         if self.plist_root.is_some() {
             return Ok(false);
         }
-        let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
-        let output = launchctl_output(&["print", &target])?;
-        Ok(output.status.success()
-            && String::from_utf8_lossy(&output.stdout).contains("state = running"))
+        #[cfg(unix)]
+        {
+            let target = format!("{}/{}", launch_domain(scope), SERVICE_LABEL);
+            let output = launchctl_output(&["print", &target])?;
+            Ok(output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("state = running"))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = scope;
+            Err(PlatformError::new(
+                ErrorCode::ConfigInvalid,
+                "launchd is unavailable on this platform",
+            ))
+        }
     }
 
-    fn logs(&self, _scope: ServiceScope, follow: bool) -> Result<String, PlatformError> {
-        let _ = follow;
-        Err(PlatformError::new(
-            ErrorCode::PlatformUnavailable,
-            "launchd log capture is not wired yet; use the plist StandardOutPath",
-        ))
+    fn logs(&self, scope: ServiceScope, follow: bool) -> Result<String, PlatformError> {
+        let path = self.log_path(scope)?;
+        if follow {
+            return Err(exec_failed(
+                &mut tail_follow_command(&path),
+                "failed to follow the launchd log file",
+            ));
+        }
+        last_log_lines(&path)
     }
 }
 
 impl LaunchdManager {
+    /// Fixed daemon log file in the scope's OCD root.
+    fn log_path(&self, scope: ServiceScope) -> Result<PathBuf, PlatformError> {
+        let name = "ocd.log";
+        if let Some(root) = &self.plist_root {
+            return Ok(root.join(name));
+        }
+        Ok(crate::instance_registry::InstanceRegistry::production()?
+            .root_for(scope)
+            .join(name))
+    }
+
     fn plist_path(&self, scope: ServiceScope) -> Result<PathBuf, PlatformError> {
         let name = format!("{SERVICE_LABEL}.plist");
         if let Some(root) = &self.plist_root {
@@ -477,19 +586,88 @@ impl LaunchdManager {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 mod fake;
 
+#[cfg(any(test, feature = "test-support"))]
 pub use fake::FakeServiceManager;
 
 fn unit_name() -> &'static str {
     "dev.open-compute.ocd.service"
 }
 
+#[cfg(unix)]
 fn launch_domain(scope: ServiceScope) -> String {
     match scope {
         ServiceScope::System => "system".to_owned(),
         ServiceScope::User => format!("gui/{}", rustix::process::getuid().as_raw()),
     }
+}
+
+const LOG_LINES: usize = 100;
+const MAX_LOG_TAIL_BYTES: u64 = 1024 * 1024;
+
+fn journalctl_command(scope: ServiceScope, follow: bool) -> Command {
+    let mut command = Command::new("journalctl");
+    if matches!(scope, ServiceScope::User) {
+        command.arg("--user");
+    }
+    command.args(["--no-pager", "-u", unit_name()]);
+    if follow {
+        command.arg("-f");
+    } else {
+        command.args(["-n", &LOG_LINES.to_string()]);
+    }
+    command
+}
+
+fn tail_follow_command(path: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/tail");
+    command.args(["-n", &LOG_LINES.to_string(), "-F"]).arg(path);
+    command
+}
+
+/// Replace this process with `command`, inheriting stdio; returns only on failure.
+#[cfg(unix)]
+fn exec_failed(command: &mut Command, message: &'static str) -> PlatformError {
+    use std::os::unix::process::CommandExt as _;
+    let _ = command.exec();
+    PlatformError::new(ErrorCode::PlatformUnavailable, message)
+}
+
+#[cfg(not(unix))]
+fn exec_failed(_command: &mut Command, message: &'static str) -> PlatformError {
+    PlatformError::new(ErrorCode::PlatformUnavailable, message)
+}
+
+/// Read the last lines of a daemon log file from a bounded tail window.
+fn last_log_lines(path: &Path) -> Result<String, PlatformError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let unreadable = || {
+        PlatformError::new(
+            ErrorCode::PlatformUnavailable,
+            "failed to read the daemon log",
+        )
+    };
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(_) => return Err(unreadable()),
+    };
+    let size = file.metadata().map_err(|_| unreadable())?.len();
+    let start = size.saturating_sub(MAX_LOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| unreadable())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| unreadable())?;
+    let text = String::from_utf8_lossy(&bytes);
+    // A window that starts mid-file drops its first, possibly partial, line.
+    let lines: Vec<&str> = text.lines().skip(usize::from(start > 0)).collect();
+    let mut tail = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    if !tail.is_empty() {
+        tail.push('\n');
+    }
+    Ok(tail)
 }
 
 fn systemctl(scope: ServiceScope, args: &[&str]) -> Result<(), PlatformError> {
@@ -524,6 +702,7 @@ fn systemctl_output(
     Ok(output)
 }
 
+#[cfg(unix)]
 fn launchctl(args: &[&str]) -> Result<(), PlatformError> {
     let status = launchctl_output(args)?.status;
     if status.success() {
@@ -536,6 +715,7 @@ fn launchctl(args: &[&str]) -> Result<(), PlatformError> {
     }
 }
 
+#[cfg(unix)]
 fn launchctl_output(args: &[&str]) -> Result<std::process::Output, PlatformError> {
     Command::new("launchctl").args(args).output().map_err(|_| {
         PlatformError::new(ErrorCode::PlatformUnavailable, "failed to invoke launchctl")
@@ -553,6 +733,7 @@ fn required_service_user(service_user: Option<&str>) -> Result<&str, PlatformErr
         })
 }
 
+#[cfg(unix)]
 fn parse_sudo_id(name: &str) -> Result<u32, PlatformError> {
     std::env::var(name)
         .ok()
@@ -565,6 +746,7 @@ fn parse_sudo_id(name: &str) -> Result<u32, PlatformError> {
         })
 }
 
+#[cfg(unix)]
 fn lookup_user_id(user: &str, flag: &str) -> Result<u32, PlatformError> {
     let output = Command::new("id")
         .args([flag, user])
@@ -592,6 +774,7 @@ fn install_definition(path: &Path, body: &[u8]) -> Result<(), PlatformError> {
                 "service definition path must be absolute and have a parent",
             )
         })?;
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -602,6 +785,13 @@ fn install_definition(path: &Path, body: &[u8]) -> Result<(), PlatformError> {
                 "failed to create service definition directory",
             )
         })?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(parent).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::InstanceRegistryInvalid,
+            "failed to create service definition directory",
+        )
+    })?;
     ensure_dir_secure(parent)
         .map_err(|error| PlatformError::new(ErrorCode::InstanceRegistryInvalid, error.message()))?;
     match fs::read(path) {
@@ -643,9 +833,9 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "service_manager_env_tests.rs"]
 mod env_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

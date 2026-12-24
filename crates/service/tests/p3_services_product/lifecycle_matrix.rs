@@ -416,7 +416,7 @@ pub(super) async fn run() {
     )
     .await;
     wait_pin_count(&version_pins, &service_invocations, target_v1.id, 0).await;
-    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 1).await;
+    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 0).await;
     let capability = dispatch(
         &transport,
         &repository,
@@ -436,7 +436,7 @@ pub(super) async fn run() {
         }),
     );
     wait_pin_count(&version_pins, &service_invocations, target_v1.id, 0).await;
-    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 1).await;
+    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 0).await;
 
     let target_v2 = deploy(
         &controller,
@@ -498,7 +498,7 @@ pub(super) async fn run() {
     }
     assert_eq!(held_tail, b"v1:held:later");
     wait_pin_count(&version_pins, &service_invocations, target_v1.id, 0).await;
-    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 1).await;
+    wait_pin_count(&version_pins, &service_invocations, caller_version.id, 0).await;
     assert_body(
         &transport,
         &repository,
@@ -538,5 +538,13 @@ pub(super) async fn run() {
     wait_service_counts(&service_invocations, (0, 0, 0)).await;
     assert!(version_pins.count(asset_version.id) <= 1);
 
+    // Drop cloned handles holding PlatformStorage before harness drops _temp on Windows.
+    drop(controller);
+    drop(service_invocations);
+    drop(version_pins);
+    drop(supervisor);
+    drop(transport);
+    drop(artifacts);
+    drop(storage);
     harness.stop().await;
 }

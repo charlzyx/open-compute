@@ -11,6 +11,9 @@ use serde_json::Value;
 #[path = "client_snapshot.rs"]
 mod snapshot;
 
+#[path = "client_directory.rs"]
+mod directory;
+
 /// Qualified provider handle. Only validated preflight can construct this type.
 #[derive(Clone)]
 pub struct QualifiedContainerProvider {
@@ -38,7 +41,13 @@ impl QualifiedContainerProvider {
     /// Verify socket security, active Broker qualification and the pinned contract.
     pub async fn preflight(config: &ContainersConfig) -> Result<Self, PlatformError> {
         config.validate()?;
+        #[cfg(unix)]
         super::socket::validate_socket(&config.broker_socket, rustix::process::getuid().as_raw())?;
+        #[cfg(windows)]
+        super::socket::validate_socket(
+            &config.broker_socket,
+            &open_compute_host::current_user_sid().map_err(|_| invalid())?,
+        )?;
         let engine = Engine::new(&config.broker_socket, "/open-compute/v1/contract").await?;
         let (status, value) = engine
             .json(Method::GET, "/open-compute/v1/contract", Value::Null)
@@ -48,7 +57,7 @@ impl QualifiedContainerProvider {
         }
         let contract: ProviderContract = serde_json::from_value(value).map_err(|_| invalid())?;
         let contract_sha256 = contract.sha256()?;
-        if contract.version != 2
+        if contract.version != ProviderContract::VERSION
             || contract.runtime != "docker"
             || !contract.qualified
             || !super::contract::opaque(&contract.exec_helper_sha256)
@@ -307,9 +316,10 @@ impl QualifiedContainerProvider {
         let response = self
             .engine
             .send_archive(
+                Method::POST,
                 "/open-compute/v1/images/load",
                 tokio::fs::File::from_std(archive),
-                size,
+                0..size,
             )
             .await?;
         if response.status().as_u16() != 200 {

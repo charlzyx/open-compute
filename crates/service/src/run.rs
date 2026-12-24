@@ -3,15 +3,14 @@
 use crate::D1ApiState;
 use crate::ai_search_backend::AiSearchBindingService;
 use crate::asset_backend::AssetBindingService;
-use crate::binding_backend::{
-    bind_binding_backend, serve_binding_backend_with_ai_search_and_snapshot_pins,
-};
+#[cfg(unix)]
+use crate::binding_backend::bind_binding_backend;
+use crate::binding_backend::serve_binding_backend_with_ai_search_and_snapshot_pins;
 use crate::cache_backend::CacheBindingService;
 use crate::cache_images_http::CacheImagesApiState;
 use crate::capabilities::{platform_capabilities, platform_release_metadata};
 use crate::config_load::LoadedConfig;
 use crate::d1_backend::D1BindingService;
-use crate::dashboard::bootstrap_dashboard;
 use crate::do_lifecycle::DurableObjectLifecycleService;
 use crate::document_parser_backend::DocumentParserBindingService;
 use crate::health::HealthCoordinator;
@@ -29,13 +28,16 @@ use crate::metrics::{
 };
 use crate::object_storage::connect_object_backend;
 use crate::observability::ObservabilityService;
-use crate::observability_backend::{bind_observability_backend, serve_observability_backend};
-use crate::p2_3_promotion::P23PromotionCoordinator;
+#[cfg(unix)]
+use crate::observability_backend::bind_observability_backend;
+use crate::observability_backend::serve_observability_backend;
 use crate::queue_api::QueueApiState;
 use crate::r2_api::R2ApiState;
 use crate::r2_backend::R2BindingService;
 use crate::r2_maintenance::R2Maintenance;
-use crate::runtime_bridge::{WorkerdTransport, bind_runtime_source, serve_runtime_source};
+#[cfg(unix)]
+use crate::runtime_bridge::bind_runtime_source;
+use crate::runtime_bridge::{WorkerdTransport, serve_runtime_source};
 use crate::runtime_generation::RuntimeGenerationResources;
 use crate::scheduler::SchedulerService;
 use crate::search_api::SearchApiState;
@@ -54,9 +56,9 @@ use open_compute_core::{
     PlatformError, ReadinessReason, Redactor, RequestId, StartupId, SystemSchedulerClock,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry,
-    HostExtensionBrokerRegistry, OsJitter, PlatformReleaseMeta, StaticConfigCompiler,
-    SupervisorState, WorkerdSupervisor, WorkerdSupervisorOptions,
+    DirectoryServicePath, ExternalServiceAddress, HostExtensionBrokerRegistry, OsJitter,
+    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
+    WorkerdSupervisorOptions,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::cache::CacheManager;
@@ -75,6 +77,7 @@ pub(crate) use daemon_lock::DaemonLock;
 mod execution;
 mod gateway;
 mod maintenance;
+pub(crate) mod portable;
 mod startup;
 mod wait;
 pub(crate) use cache_clean::clean_global_cache;
@@ -88,12 +91,13 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{RwLock, Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 pub(crate) use wait::join_listener;
+use wait::wait_instance_and_servers;
 #[cfg(test)]
 pub(crate) use wait::{join_runtime_source, join_scheduler};
-use wait::{wait_for_supervisor_running, wait_instance_and_servers};
 
 /// Injected failure after a named stage.
 #[cfg(any(test, feature = "test-support"))]
@@ -123,6 +127,8 @@ pub struct RunOptions {
     pub daemon_server: DaemonServerConfig,
     /// Shared Gateway settings supplied by the isolated test OCD scope.
     pub daemon_gateway: Option<DaemonGatewayConfig>,
+    /// Shared external ingress listener supplied by the isolated test OCD scope.
+    pub daemon_external_ingress: Option<open_compute_core::DaemonExternalIngressConfig>,
     /// Fail after this stage.
     pub fail_after: Option<FailAfter>,
     /// Recorded stage names.
@@ -137,12 +143,18 @@ pub struct RunOptions {
 struct RunInner {
     daemon_server: DaemonServerConfig,
     daemon_gateway: Option<DaemonGatewayConfig>,
+    daemon_external_ingress: Option<open_compute_core::DaemonExternalIngressConfig>,
+    /// Set while the optional external ingress listener serves.
+    external_ingress_bound: Option<Arc<std::sync::atomic::AtomicBool>>,
     daemon_artifacts: DaemonArtifactsConfig,
     daemon_metrics: DaemonMetricsConfig,
     shared_package: Option<open_compute_runtime::RuntimePackage>,
     artifact_requests: Option<Arc<Semaphore>>,
     scope: Option<ServiceScope>,
+    runtime_sockets_dir: Option<std::path::PathBuf>,
+    expected_instance_id: Option<InstanceId>,
     shutdown: Option<watch::Receiver<bool>>,
+    external_shutdown: Option<watch::Receiver<bool>>,
     daemon_api: Option<daemon_control::DaemonApi>,
     dashboard_auth: Option<Arc<crate::dashboard_auth::DashboardAuth>>,
     shared_routes: Option<http::SharedRoutes>,
@@ -158,7 +170,6 @@ struct RunInner {
     stages: Arc<Mutex<Vec<&'static str>>>,
     #[cfg(any(test, feature = "test-support"))]
     last_public_addr: Arc<Mutex<Option<SocketAddr>>>,
-    #[cfg(any(test, feature = "test-support"))]
     stop_on_instance_error: bool,
     instance_registry: Option<InstanceRegistry>,
 }
@@ -174,32 +185,42 @@ impl RunInner {
     }
 }
 
-/// Run the selected OCD scope until SIGINT/SIGTERM.
+/// Run the selected OCD scope until SIGINT/SIGTERM (Unix) or Ctrl-C (Windows).
 pub async fn run_platform(
     scope: ServiceScope,
     registry: InstanceRegistry,
 ) -> Result<(), PlatformError> {
-    validate_scope_runtime_owner(registry.root_for(scope))?;
+    run_platform_inner(scope, registry, None).await
+}
+
+/// Run the selected OCD scope until `external_shutdown` fires or an OS stop signal arrives.
+pub async fn run_platform_with_shutdown(
+    scope: ServiceScope,
+    registry: InstanceRegistry,
+    external_shutdown: watch::Receiver<bool>,
+) -> Result<(), PlatformError> {
+    run_platform_inner(scope, registry, Some(external_shutdown)).await
+}
+
+async fn run_platform_inner(
+    scope: ServiceScope,
+    registry: InstanceRegistry,
+    external_shutdown: Option<watch::Receiver<bool>>,
+) -> Result<(), PlatformError> {
+    validate_runtime_user()?;
     let _daemon_lock = DaemonLock::acquire(registry.root_for(scope))?;
-    crate::setup::recover_setup_staging(
-        registry.root_for(scope),
-        rustix::process::getuid().as_raw(),
-    )?;
+    crate::setup::recover_setup_staging(registry.root_for(scope))?;
     let records = registry.list_scope(scope)?;
     let daemon_server = registry.server_config(scope)?;
     let daemon_gateway = registry.gateway_config(scope)?;
+    let daemon_external_ingress = registry.external_ingress_config(scope)?;
     let daemon_artifacts = registry.artifacts_config(scope)?;
     let daemon_metrics = registry.metrics_config(scope)?;
     let credentials = validate_registered_tokens(&records, &daemon_server)?;
     let loaded_instances = records
         .iter()
         .filter(|record| record.autostart)
-        .map(|record| {
-            crate::config_load::load_platform_config_from(
-                record.config_path(),
-                std::path::Path::new("/"),
-            )
-        })
+        .map(|record| crate::config_load::load_absolute_platform_config(record.config_path()))
         .collect::<Result<Vec<_>, _>>()?;
     let root = registry.root_for(scope).to_path_buf();
     let cache_dir = root.join("cache");
@@ -214,15 +235,12 @@ pub async fn run_platform(
             "shared runtime materialization failed",
         )
     })??;
-    let (_, caddy_digest) = shared_package.caddy()?;
     crate::task_workspace::recover(
         &root.join("tmp"),
         &["caddy-tool-", "caddy-validate-"],
         "tool.lease",
-        caddy_digest,
     )?;
     let plan = DaemonPlan {
-        manifest_digest: crate::instance_registry::manifest_digest(&root)?,
         root,
         scope,
         registry: registry.clone(),
@@ -232,29 +250,24 @@ pub async fn run_platform(
     let opts = RunInner {
         daemon_server,
         daemon_gateway,
+        daemon_external_ingress,
         daemon_artifacts,
         daemon_metrics,
         shared_package: Some(shared_package),
         scope: Some(scope),
+        external_shutdown,
         instance_registry: Some(registry),
         ..RunInner::default()
     };
     run_until_signal(loaded_instances, opts, Some(plan)).await
 }
 
-fn validate_scope_runtime_owner(root: &std::path::Path) -> Result<(), PlatformError> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = rustix::process::getuid().as_raw();
-    let owner = std::fs::symlink_metadata(root).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::PathInvalid,
-            "OCD_DIR is unavailable; run scoped setup before starting the daemon",
-        )
-    })?;
-    if uid == 0 || !owner.is_dir() || owner.file_type().is_symlink() || owner.uid() != uid {
+fn validate_runtime_user() -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    if rustix::process::getuid().as_raw() == 0 {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
-            "OCD daemon must run as the non-root owner of OCD_DIR",
+            "OCD daemon must run as a non-root user",
         ));
     }
     Ok(())
@@ -296,12 +309,20 @@ pub async fn run_platform_with(
         .map(|registry| registry.metrics_config(scope))
         .transpose()?
         .unwrap_or_default();
+    let daemon_external_ingress = opts
+        .instance_registry
+        .as_ref()
+        .map(|registry| registry.external_ingress_config(scope))
+        .transpose()?
+        .flatten()
+        .or(opts.daemon_external_ingress);
     run_until_signal(
         vec![loaded],
         RunInner {
             daemon_server: opts.daemon_server,
             daemon_artifacts,
             daemon_gateway,
+            daemon_external_ingress,
             daemon_metrics,
             scope: Some(scope),
             fail_after: opts.fail_after,
@@ -368,6 +389,7 @@ async fn run_until_signal(
     remember_bind(&opts, Some(public_bound));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut listeners = tokio::task::JoinSet::new();
+    let external_ingress = start_external_ingress(&mut opts, &routes, shutdown_rx.clone()).await;
     let gateway = gateway::start(
         &loaded_instances,
         &opts,
@@ -417,10 +439,7 @@ async fn run_until_signal(
             .await
         });
     }
-    #[cfg(any(test, feature = "test-support"))]
     let stop_on_instance_error = opts.stop_on_instance_error;
-    #[cfg(not(any(test, feature = "test-support")))]
-    let stop_on_instance_error = false;
     let mut instances = tokio::task::JoinSet::new();
     let mut active = HashMap::<InstanceId, watch::Sender<bool>>::new();
     let mut instance_shutdowns = Vec::new();
@@ -444,22 +463,48 @@ async fn run_until_signal(
             daemon_api.as_ref(),
         )?;
     }
+    let mut external_shutdown = opts.external_shutdown.take();
+    #[cfg(unix)]
     let mut sigterm = signal(SignalKind::terminate()).ok();
+    #[cfg(unix)]
     let mut sigint = signal(SignalKind::interrupt()).ok();
+    #[cfg(windows)]
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(windows)]
+    tokio::pin!(ctrl_c);
     let mut result = Ok(());
     loop {
         tokio::select! {
             _ = async {
-                match sigterm.as_mut() {
-                    Some(signal) => { signal.recv().await; }
+                match external_shutdown.as_mut() {
+                    Some(rx) => {
+                        if *rx.borrow() {
+                            return;
+                        }
+                        let _ = rx.changed().await;
+                    }
                     None => std::future::pending::<()>().await,
                 }
             } => break,
             _ = async {
+                #[cfg(unix)]
+                match sigterm.as_mut() {
+                    Some(signal) => { signal.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+                #[cfg(windows)]
+                {
+                    let _ = ctrl_c.as_mut().await;
+                }
+            } => break,
+            _ = async {
+                #[cfg(unix)]
                 match sigint.as_mut() {
                     Some(signal) => { signal.recv().await; }
                     None => std::future::pending::<()>().await,
                 }
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
             } => break,
             listener = listeners.join_next() => {
                 result = Err(listener.map_or_else(
@@ -475,6 +520,10 @@ async fn run_until_signal(
                 }
             } => {
                 if let Some(command) = command {
+                    if matches!(command.request, daemon_control::ControlRequest::ShutdownDaemon) {
+                        let _ = command.reply.send(Ok(None));
+                        break;
+                    }
                     let response = match (&command.request, daemon_api.as_ref()) {
                         (daemon_control::ControlRequest::CleanGlobalCache { dry_run }, Some(api)) => {
                             plan.as_ref()
@@ -567,6 +616,9 @@ async fn run_until_signal(
             result = Err(error);
         }
     }
+    if let Some(external_ingress) = external_ingress {
+        let _ = external_ingress.await;
+    }
     while let Some(listener) = listeners.join_next().await {
         if let Err(error) = listener
             .map_err(|_| {
@@ -581,6 +633,44 @@ async fn run_until_signal(
     result
 }
 
+/// Serve the optional external ingress listener apart from the required listeners.
+///
+/// A bind or serve failure makes only external origins unavailable; local and managed
+/// ingress keep serving.
+async fn start_external_ingress(
+    opts: &mut RunInner,
+    routes: &http::SharedRoutes,
+    mut shutdown: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let config = opts.daemon_external_ingress.clone()?;
+    let listener = match http::bind(config.bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::warn!(
+                code = error.code().as_str(),
+                "external ingress listener is unavailable"
+            );
+            return None;
+        }
+    };
+    let bound = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    opts.external_ingress_bound = Some(bound.clone());
+    let router = routes.external_router(config);
+    Some(tokio::spawn(async move {
+        let result = http::serve_until(listener, router, async move {
+            let _ = shutdown.changed().await;
+        })
+        .await;
+        bound.store(false, std::sync::atomic::Ordering::Release);
+        if let Err(error) = result {
+            tracing::warn!(
+                code = error.code().as_str(),
+                "external ingress listener stopped"
+            );
+        }
+    }))
+}
+
 async fn run_inner(loaded: LoadedConfig, opts: RunInner) -> Result<(), PlatformError> {
     let prepared = startup::prepare(loaded, opts).await?;
     Box::pin(run_prepared(prepared)).await
@@ -592,24 +682,23 @@ fn update_do_storage_health(
     health: &HealthCoordinator,
     metrics: &MetricsRegistry,
 ) -> Result<(), PlatformError> {
-    let used = storage.filesystem_used_percent()?;
-    let watermark = if used >= config.disk_stop_writes_percent {
-        2
-    } else if used >= config.disk_high_watermark_percent {
-        1
-    } else {
-        0
-    };
-    metrics.set_do_storage_watermark(watermark);
-    let state = if watermark == 0 {
-        ComponentState::Healthy
-    } else {
-        ComponentState::Degraded
-    };
-    let reason = match watermark {
-        0 => ReadinessReason::Ready,
-        1 => ReadinessReason::DiskSoftLimit,
-        _ => ReadinessReason::DiskHardLimit,
+    let (available_bytes, _) = storage.filesystem_space()?;
+    report_do_storage_health(config, available_bytes, health, metrics)
+}
+
+fn report_do_storage_health(
+    config: &open_compute_core::DurableObjectsConfig,
+    available_bytes: u64,
+    health: &HealthCoordinator,
+    metrics: &MetricsRegistry,
+) -> Result<(), PlatformError> {
+    use open_compute_core::config::DoStorageWatermark;
+    let watermark = config.storage_watermark(available_bytes);
+    metrics.set_do_storage_watermark(watermark as usize);
+    let (state, reason) = match watermark {
+        DoStorageWatermark::Normal => (ComponentState::Healthy, ReadinessReason::Ready),
+        DoStorageWatermark::High => (ComponentState::Degraded, ReadinessReason::DiskSoftLimit),
+        DoStorageWatermark::Stop => (ComponentState::Degraded, ReadinessReason::DiskHardLimit),
     };
     health.set_component(ComponentName::DataDir, state, Some(reason))
 }

@@ -147,6 +147,11 @@ const topics: TopicDefinition[] = [
         link("Gateway overview", "Gateway 概览", "/gateway"),
         link("DNS and TLS", "DNS 与 TLS", "/gateway/dns-tls"),
         link("Caddy configuration", "Caddy 配置", "/gateway/caddy"),
+        link(
+          "External reverse proxy",
+          "外部反向代理",
+          "/gateway/external-proxy",
+        ),
       ]),
       group("Reliability", "可靠性", groupIcons.reliability, [
         link("Health and monitoring", "健康与监控", "/ocd/health"),
@@ -196,6 +201,7 @@ const topics: TopicDefinition[] = [
       ]),
       group("Compute", "计算", groupIcons.compute, [
         link("Durable Objects", "Durable Objects", "/durable-objects"),
+        link("Containers", "Containers", "/containers"),
         link("Queues", "Queues", "/queues"),
         link("Workflows", "Workflows", "/workflows"),
         link("Browser Run", "Browser Run", "/browser-run"),
@@ -215,6 +221,7 @@ const topics: TopicDefinition[] = [
       { nested: true, prefix: "/r2" },
       { nested: true, prefix: "/vectorize" },
       { nested: true, prefix: "/durable-objects" },
+      { nested: true, prefix: "/containers" },
       { nested: true, prefix: "/queues" },
       { nested: true, prefix: "/workflows" },
       { nested: true, prefix: "/browser-run" },

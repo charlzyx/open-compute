@@ -15,8 +15,7 @@ pub(super) async fn assert_stale_provider_ack_is_scoped(
         serde_json::from_slice(&fs::read(work_a.join("provider.lease")).unwrap()).unwrap();
     let before_b = fs::read(work_b.join("provider.lease")).unwrap();
     let marker = work_a.join(".ocd-test-duplicate-ack-once");
-    fs::write(&marker, []).unwrap();
-    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    common::write_file_mode(&marker, [], 0o600);
     let host_a = format!("ack-worker.{alpha}.localhost");
     let host_b = format!("shared-worker.{beta}.localhost");
     upload_ack_worker(address, alpha, "first").await;
@@ -44,7 +43,7 @@ pub(super) async fn assert_stale_provider_ack_is_scoped(
     }
     let after_a: serde_json::Value =
         serde_json::from_slice(&fs::read(work_a.join("provider.lease")).unwrap()).unwrap();
-    assert_ne!(after_a["pid"], before_a["pid"]);
+    assert_ne!(after_a["pgid"], before_a["pgid"]);
 }
 
 async fn upload_ack_worker(address: SocketAddr, instance_id: &str, revision: &str) {

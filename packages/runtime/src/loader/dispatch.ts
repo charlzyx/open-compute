@@ -16,12 +16,10 @@ import {
   doPolicy,
   INTERNAL_HEADERS,
   isRecord,
-  loadTenantStub,
   resolveSnapshot,
   snapshotWorkerCode,
   stableCode,
   tenantGlobalOutbound,
-  TOKEN_HEADER,
 } from "./shared.js";
 
 const MAX_QUEUE_MESSAGES = 100;
@@ -117,9 +115,6 @@ function classify(
   for (const [code, status] of WORKFLOW_ERRORS) {
     if (message.includes(code)) return [code, status];
   }
-  if (/WorkerLoader (?:cache|namespace) capacity exceeded/i.test(message)) {
-    return ["SERVICE_LIMIT_EXCEEDED", 429];
-  }
   if (/entrypoint|no such entrypoint|was not found/i.test(message)) {
     return ["ENTRYPOINT_NOT_FOUND", 404];
   }
@@ -182,12 +177,10 @@ export async function handleDispatch(
   const requestId =
     request.headers.get("x-open-compute-request-id") || crypto.randomUUID();
   let executionStarted = false;
-  let releaseTenant = (): void => {};
   try {
     const entrypoint =
       request.headers.get("x-open-compute-entrypoint") || undefined;
     const envelope = assertEnvelope(request, validation, entrypoint);
-    const internalToken = request.headers.get(TOKEN_HEADER) || "";
     const scope = validation
       ? probe || entrypoint
         ? "probe"
@@ -195,7 +188,7 @@ export async function handleDispatch(
       : "runtime";
     // Runtime hits reuse the verified snapshot for this route generation.
     // Validation still resolves on every call.
-    const snapshot = await resolveSnapshot(env, envelope, scope, internalToken);
+    const snapshot = await resolveSnapshot(env, envelope, scope);
     const runtimeKey = validation
       ? `${envelope.runtimeKey}/validation`
       : envelope.runtimeKey;
@@ -243,38 +236,31 @@ export async function handleDispatch(
     if (snapshot.contentKind !== "worker")
       throw bindingError("VERSION_INVARIANT_VIOLATION");
     let cold = false;
-    const loadedTenant = await loadTenantStub(
-      env,
-      envelope.loaderKey,
-      runtimeKey,
-      async () => {
-        cold = true;
-        const code = await assembleOnce(runtimeKey, async () => {
-          const built = modulesFor(snapshot, validation, entrypoint);
-          return {
-            ...(await snapshotWorkerCode(env, snapshot, scope, internalToken)),
-            mainModule: built.mainModule,
-            modules: built.modules,
-            ...(validation
-              ? validationEnv(snapshot, built.policy, env.WORKER_LOADER_FACTORY)
-              : tenantEnv(
-                  snapshot,
-                  built.policy,
-                  ctx,
-                  env.WORKER_LOADER_FACTORY,
-                  versionId,
-                  doPolicy(env),
-                  false,
-                  entrypoint ?? "default",
-                )),
-            globalOutbound: tenantGlobalOutbound(env, validation),
-          };
-        });
-        return code;
-      },
-    );
-    releaseTenant = loadedTenant.release;
-    const stub = loadedTenant.stub;
+    const stub = env.LOADER.get(runtimeKey, async () => {
+      cold = true;
+      const code = await assembleOnce(runtimeKey, async () => {
+        const built = modulesFor(snapshot, validation, entrypoint);
+        return {
+          ...(await snapshotWorkerCode(env, snapshot, scope)),
+          mainModule: built.mainModule,
+          modules: built.modules,
+          ...(validation
+            ? validationEnv(snapshot, built.policy, env.WORKER_LOADER_FACTORY)
+            : tenantEnv(
+                snapshot,
+                built.policy,
+                ctx,
+                env.WORKER_LOADER_FACTORY,
+                versionId,
+                doPolicy(env),
+                false,
+                entrypoint ?? "default",
+              )),
+          globalOutbound: tenantGlobalOutbound(env, validation),
+        };
+      });
+      return code;
+    });
     const target = validation
       ? stub.getEntrypoint()
       : observedEntrypoint(
@@ -353,8 +339,6 @@ export async function handleDispatch(
     if (executionStarted)
       response.headers.set("x-open-compute-execution-started", "1");
     return response;
-  } finally {
-    releaseTenant();
   }
 }
 
@@ -438,66 +422,44 @@ async function customEventTarget(
   const entrypoint =
     request.headers.get("x-open-compute-entrypoint") || undefined;
   const envelope = assertEnvelope(request, false, entrypoint);
-  const internalToken = request.headers.get(TOKEN_HEADER) || "";
-  const snapshot = await resolveSnapshot(
-    env,
-    envelope,
-    "runtime",
-    internalToken,
-  );
+  const snapshot = await resolveSnapshot(env, envelope, "runtime");
   const runtimeKey = envelope.runtimeKey;
   let cold = false;
-  const loadedTenant = await loadTenantStub(
-    env,
-    envelope.loaderKey,
-    runtimeKey,
-    async () => {
-      cold = true;
-      return assembleOnce(runtimeKey, async () => {
-        const built = modulesFor(snapshot, false, entrypoint);
-        const versionId = envelope.loaderKey.split("/")[2]!;
-        const code = {
-          ...(await snapshotWorkerCode(
-            env,
-            snapshot,
-            "runtime",
-            internalToken,
-          )),
-          mainModule: built.mainModule,
-          modules: built.modules,
-          ...tenantEnv(
-            snapshot,
-            built.policy,
-            ctx,
-            env.WORKER_LOADER_FACTORY,
-            versionId,
-            doPolicy(env),
-            false,
-            entrypoint ?? "default",
-          ),
-          globalOutbound: tenantGlobalOutbound(env, false),
-        };
-        return code;
-      });
-    },
-  );
-  try {
-    return {
-      target: observedEntrypoint(
-        loadedTenant.stub,
-        env.WORKER_LOADER_FACTORY,
-        ctx,
-        snapshot.observability,
-        entrypoint,
-      ),
-      snapshot,
-      loaderOutcome: () => (cold ? "cold" : "warm"),
-      release: loadedTenant.release,
-    };
-  } catch (error) {
-    loadedTenant.release();
-    throw error;
-  }
+  const stub = env.LOADER.get(runtimeKey, async () => {
+    cold = true;
+    return assembleOnce(runtimeKey, async () => {
+      const built = modulesFor(snapshot, false, entrypoint);
+      const versionId = envelope.loaderKey.split("/")[2]!;
+      const code = {
+        ...(await snapshotWorkerCode(env, snapshot, "runtime")),
+        mainModule: built.mainModule,
+        modules: built.modules,
+        ...tenantEnv(
+          snapshot,
+          built.policy,
+          ctx,
+          env.WORKER_LOADER_FACTORY,
+          versionId,
+          doPolicy(env),
+          false,
+          entrypoint ?? "default",
+        ),
+        globalOutbound: tenantGlobalOutbound(env, false),
+      };
+      return code;
+    });
+  });
+  return {
+    target: observedEntrypoint(
+      stub,
+      env.WORKER_LOADER_FACTORY,
+      ctx,
+      snapshot.observability,
+      entrypoint,
+    ),
+    snapshot,
+    loaderOutcome: () => (cold ? "cold" : "warm"),
+  };
 }
 
 export async function handleQueue(
@@ -505,7 +467,6 @@ export async function handleQueue(
   env: LoaderEnv,
   ctx: ExecutionContext,
 ) {
-  let releaseTenant = (): void => {};
   try {
     const payload: unknown = await request.json().catch(() => {
       throw bindingError("QUEUE_DISPOSITION_INVALID");
@@ -553,7 +514,6 @@ export async function handleQueue(
     });
     const metadata = queueBatchMetadata(payload.metadata);
     const loaded = await customEventTarget(request, env, ctx);
-    releaseTenant = loaded.release;
     const result = await loaded.target.queue(
       payload.queueName,
       messages,
@@ -572,8 +532,6 @@ export async function handleQueue(
       stable ? 422 : 500,
       null,
     );
-  } finally {
-    releaseTenant();
   }
 }
 
@@ -582,7 +540,6 @@ export async function handleScheduled(
   env: LoaderEnv,
   ctx: ExecutionContext,
 ) {
-  let releaseTenant = (): void => {};
   try {
     const payload: unknown = await request.json().catch(() => {
       throw bindingError("CRON_EXPRESSION_INVALID");
@@ -616,7 +573,6 @@ export async function handleScheduled(
     if (!Number.isFinite(scheduledTime.getTime()))
       throw bindingError("CRON_EXPRESSION_INVALID");
     const loaded = await customEventTarget(request, env, ctx);
-    releaseTenant = loaded.release;
     const target = loaded.snapshot.scheduledTargets.find(
       (value) => value.cron === payload.cron,
     );
@@ -648,8 +604,6 @@ export async function handleScheduled(
       stable ? 422 : 500,
       null,
     );
-  } finally {
-    releaseTenant();
   }
 }
 
@@ -659,28 +613,14 @@ export async function validateDurableObjectClass(
 ) {
   const className = request.headers.get("x-open-compute-entrypoint") || "";
   const envelope = assertEnvelope(request, true, className);
-  const internalToken = request.headers.get(TOKEN_HEADER) || "";
-  const snapshot = await resolveSnapshot(
-    env,
-    envelope,
-    "validation",
-    internalToken,
-  );
-  let releaseTenant = (): void => {};
+  const snapshot = await resolveSnapshot(env, envelope, "validation");
   try {
-    const loadedTenant = await loadTenantStub(
-      env,
-      envelope.loaderKey,
+    const loaded = env.LOADER.get(
       `validate-do/${envelope.runtimeKey}`,
       async () => {
         const built = modulesFor(snapshot, true, className, true);
         return {
-          ...(await snapshotWorkerCode(
-            env,
-            snapshot,
-            "validation",
-            internalToken,
-          )),
+          ...(await snapshotWorkerCode(env, snapshot, "validation")),
           mainModule: built.mainModule,
           modules: built.modules,
           ...validationEnv(snapshot, built.policy, env.WORKER_LOADER_FACTORY),
@@ -688,9 +628,8 @@ export async function validateDurableObjectClass(
         };
       },
     );
-    releaseTenant = loadedTenant.release;
     // WorkerLoader class handles are lazy; a host probe must complete loading.
-    const response = await loadedTenant.stub
+    const response = await loaded
       .getEntrypoint()
       .fetch("https://validation.invalid/");
     if (
@@ -701,7 +640,5 @@ export async function validateDurableObjectClass(
     return new Response(null, { status: 204 });
   } catch {
     return stableError("DO_CLASS_NOT_FOUND", 422, null);
-  } finally {
-    releaseTenant();
   }
 }

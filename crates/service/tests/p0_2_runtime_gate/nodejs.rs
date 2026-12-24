@@ -23,7 +23,7 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
     let assets = root.join("packages/runtime");
-    let temp = tempfile::tempdir().unwrap();
+    let temp = common::short_tempdir();
     let host_probe = temp.path().join("host-secret.txt");
     std::fs::write(&host_probe, PLATFORM_SECRET).unwrap();
     let storage = Arc::new(
@@ -36,12 +36,12 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
         .await
         .expect("formal pinned runtime");
 
-    let auth = GenerationAuthRegistry::new();
-    let binding_auth = GenerationAuthRegistry::new();
-    let source_listener = bind_runtime_source().await.unwrap();
-    let source_addr = source_listener.local_addr().unwrap();
-    let binding_listener = bind_binding_backend().await.unwrap();
-    let binding_addr = binding_listener.local_addr().unwrap();
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let mut binding_shutdown_rx = shutdown_tx.subscribe();
     let source_task = tokio::spawn({
@@ -52,9 +52,9 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
             open_compute_service::runtime_bridge::python_runtime_pin(&runtime),
         )
         .unwrap();
-        let auth = auth.clone();
+
         async move {
-            serve_runtime_source(source_listener, source, auth, None, async move {
+            serve_runtime_source(source_listener, source, None, async move {
                 let _ = shutdown_rx.changed().await;
             })
             .await
@@ -62,12 +62,11 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
     });
     let binding_task = tokio::spawn({
         let storage = storage.clone();
-        let auth = binding_auth.clone();
+
         async move {
             serve_binding_backend(
                 binding_listener,
                 storage.clone(),
-                auth,
                 ResourcePins::new(),
                 Arc::new(SqliteKvBindingExecutor::new(storage, Arc::new(SystemClock))),
                 None,
@@ -90,16 +89,15 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
         lock.clone(),
         assets,
         storage.data_dir().runtime_dir(),
+        storage.data_dir().runtime_dir().join("ingress.sock"),
         PlatformReleaseMeta {
             version: "p0.2-gate".to_owned(),
         },
         Duration::from_secs(20),
         Redactor::new(),
-    )
-    .with_generation_auth(auth.clone())
-    .with_binding_generation_auth(binding_auth.clone());
+    );
     let supervisor_slot = Arc::new(Mutex::new(None));
-    let transport = WorkerdTransport::new(auth.clone(), supervisor_slot.clone());
+    let transport = WorkerdTransport::new(supervisor_slot.clone());
     let do_storage = storage
         .data_dir()
         .prepare_durable_object_storage(
@@ -107,6 +105,7 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -116,13 +115,23 @@ async fn p0_2_nodejs_default_surface_isolation_and_unsupported_stubs() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p0-2-gate.lease")),
         },
-        vec![
-            ExternalServiceAddress::loopback("runtime-source", source_addr).unwrap(),
-            ExternalServiceAddress::loopback("binding-backend", binding_addr).unwrap(),
-            ExternalServiceAddress::loopback("observability-backend", binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-        vec![auth.clone(), binding_auth.clone()],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(storage.data_dir().runtime_dir().join("p0-2-gate.lease")),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();
@@ -281,7 +290,10 @@ async fn exercise(
     }
     assert_eq!(negative["invalidTransport"]["opened"], false);
     for result in negative["node"].as_array().unwrap() {
-        assert_eq!(result["opened"], false);
-        assert_eq!(result["timeout"], false);
+        assert_eq!(result["opened"], false, "node:net probe opened: {result}");
+        assert_eq!(
+            result["timeout"], false,
+            "node:net probe timed out: {result}"
+        );
     }
 }

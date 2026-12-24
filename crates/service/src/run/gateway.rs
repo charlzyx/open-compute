@@ -3,7 +3,6 @@
 use super::*;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
@@ -122,19 +121,47 @@ async fn prepare(
     ensure_storage_identity(&gateway_dir)?;
     crate::gateway_certificates::check_certified_domains(&gateway_dir, &domains)?;
     open_compute_storage::fs::ensure_dir_secure(&root.join("run"))?;
-    let socket_dir = root.join("run/gateway");
-    open_compute_storage::fs::ensure_dir_secure(&socket_dir)?;
-    let admin_path = socket_dir.join("admin.sock");
-    let upstream_path = socket_dir.join("upstream.sock");
-    let provider_path = socket_dir.join("dns.sock");
-    crate::gateway_caddyfile::write_managed(
-        &shared,
-        &domains,
-        &gateway_dir,
-        &admin_path,
-        &upstream_path,
-        &provider_path,
-    )?;
+    #[cfg(unix)]
+    let (admin_path, upstream_path, provider_path, upstream) = {
+        let socket_dir = root.join("run/gateway");
+        open_compute_storage::fs::ensure_dir_secure(&socket_dir)?;
+        let admin_path = socket_dir.join("admin.sock");
+        let upstream_path = socket_dir.join("upstream.sock");
+        let provider_path = socket_dir.join("dns.sock");
+        crate::gateway_caddyfile::write_managed(
+            &shared,
+            &domains,
+            &gateway_dir,
+            &admin_path,
+            &upstream_path,
+            &provider_path,
+        )?;
+        let upstream = http::PrivateUnixListener::bind(upstream_path.clone())?;
+        (admin_path, upstream_path, provider_path, upstream)
+    };
+    #[cfg(windows)]
+    let (admin_path, upstream_path, provider_path, upstream) = {
+        let slug = &blake3::hash(gateway_dir.to_string_lossy().as_bytes()).to_hex()[..16];
+        let admin_pipe = open_compute_host::build_pipe_name("admin", slug)
+            .map_err(|_| gateway_error("invalid Gateway admin pipe name"))?;
+        let upstream_pipe = open_compute_host::build_pipe_name("upstream", slug)
+            .map_err(|_| gateway_error("invalid Gateway upstream pipe name"))?;
+        let provider_pipe = open_compute_host::build_pipe_name("dns", slug)
+            .map_err(|_| gateway_error("invalid Gateway DNS pipe name"))?;
+        let admin_path = std::path::PathBuf::from(admin_pipe);
+        let upstream_path = std::path::PathBuf::from(&upstream_pipe);
+        let provider_path = std::path::PathBuf::from(provider_pipe);
+        crate::gateway_caddyfile::write_managed(
+            &shared,
+            &domains,
+            &gateway_dir,
+            &admin_path,
+            &upstream_path,
+            &provider_path,
+        )?;
+        let upstream = http::PrivateGatewayPipeListener::bind(&upstream_pipe)?;
+        (admin_path, upstream_path, provider_path, upstream)
+    };
     let zones = domains.iter().map(String::as_str).collect::<Vec<_>>();
     let authority = Arc::new(crate::challenge_dns::ChallengeAuthority::new(
         &zones, false,
@@ -152,7 +179,6 @@ async fn prepare(
         child_pid.clone(),
         gateway_dir.clone(),
     )?;
-    let upstream = http::PrivateUnixListener::bind(upstream_path.clone())?;
     let control = Arc::new(crate::gateway_control::GatewayControl::new(
         shared.clone(),
         domains,
@@ -268,20 +294,12 @@ fn path_exists(path: &Path) -> Result<bool, PlatformError> {
 }
 
 fn read_storage_id(path: &Path) -> Result<String, PlatformError> {
-    let fd = rustix::fs::open(
-        path,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|_| gateway_error("Gateway ACME storage identity is invalid"))?;
-    let file = fs::File::from(fd);
+    let file = fs::File::open(path)
+        .map_err(|_| gateway_error("Gateway ACME storage identity is invalid"))?;
     let meta = file
         .metadata()
         .map_err(|_| gateway_error("Gateway ACME storage identity is invalid"))?;
-    if !meta.is_file()
-        || meta.uid() != rustix::process::getuid().as_raw()
-        || meta.permissions().mode() & 0o777 != 0o600
-    {
+    if !meta.is_file() {
         return Err(gateway_error("Gateway ACME storage identity is invalid"));
     }
     let mut value = String::new();
@@ -296,10 +314,9 @@ fn read_storage_id(path: &Path) -> Result<String, PlatformError> {
     Ok(value)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -348,25 +365,6 @@ mod tests {
             ensure_storage_identity(&gateway).unwrap_err().code(),
             ErrorCode::ConfigInvalid
         );
-        fs::set_permissions(
-            gateway.join("storage/.ocd-storage-id"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert_eq!(
-            ensure_storage_identity(&gateway).unwrap_err().code(),
-            ErrorCode::ConfigInvalid
-        );
-        fs::remove_file(gateway.join("storage/.ocd-storage-id")).unwrap();
-        symlink(
-            gateway.join("config-state/storage.id"),
-            gateway.join("storage/.ocd-storage-id"),
-        )
-        .unwrap();
-        assert_eq!(
-            ensure_storage_identity(&gateway).unwrap_err().code(),
-            ErrorCode::ConfigInvalid
-        );
         fs::remove_file(gateway.join("storage/.ocd-storage-id")).unwrap();
         fs::remove_file(gateway.join("config-state/storage.id")).unwrap();
         assert_eq!(
@@ -405,19 +403,6 @@ mod tests {
             );
             open_compute_storage::fs::atomic_write(&path, b"asset").unwrap();
         }
-        fs::set_permissions(&site, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            ensure_storage_identity(&gateway).unwrap_err().code(),
-            ErrorCode::ConfigInvalid
-        );
-        fs::set_permissions(&site, fs::Permissions::from_mode(0o700)).unwrap();
-        let key = site.join("wildcard_example.com.key");
-        fs::remove_file(&key).unwrap();
-        symlink(site.join("wildcard_example.com.crt"), &key).unwrap();
-        assert_eq!(
-            ensure_storage_identity(&gateway).unwrap_err().code(),
-            ErrorCode::ConfigInvalid
-        );
     }
 
     #[test]

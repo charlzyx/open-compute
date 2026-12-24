@@ -4,7 +4,12 @@
 
 mod cf;
 mod cleanup;
+#[path = "../common/mod.rs"]
+mod common;
+mod directory_snapshots;
 mod exec_options;
+mod exec_options_probe;
+mod exec_users;
 mod http;
 mod images;
 mod inactivity;
@@ -117,12 +122,7 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
     let provider = QualifiedContainerProvider::preflight(&inputs.containers).await
         .expect("P23 requires active qualified Linux Docker; protocol mocks and OrbStack quota are not evidence");
     provider.ensure_active().await.unwrap();
-    let purpose = repo().join(".temp/p23-product");
-    fs::create_dir_all(&purpose).unwrap();
-    let directory = tempfile::Builder::new()
-        .prefix("run-")
-        .tempdir_in(&purpose)
-        .unwrap();
+    let directory = tempfile::Builder::new().prefix("run-").tempdir().unwrap();
     let root = directory.path().to_owned();
     let _evidence = platform_process::Evidence(Some(directory));
     let data = root.join("data");
@@ -421,6 +421,7 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
             "http":{"matched":"http-specific","unmatched":"http-fallback","closed":true}
         })
     );
+    exec_users::lifecycle(&client, &public, &host, false).await;
     assert_eq!(
         tenant(
             &client,
@@ -637,6 +638,7 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
     )
     .await;
     signals::lifecycle(&client, &public, &host).await;
+    exec_users::lifecycle(&client, &public, &host, true).await;
     exec_options::lifecycle(&client, &public, &host).await;
     named_images::assert_stopped(&data, instance, named_application, &provider).await;
     let saved = snapshots::capture_and_cross_restore(
@@ -649,11 +651,57 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
         &provider,
     )
     .await;
-    let cleanup_image = ContainerAuthority::new(
-        &ControlDb::open_readonly_wal_aware(&data.join("control.sqlite"), 1000).unwrap(),
+    cf::set_directory_capture(&project, true);
+    cf::deploy(
+        &project,
+        &state,
+        &admin,
+        account,
+        "directories",
+        &replacement_image,
+        [&image, &replacement_image],
     )
-    .image(instance, &saved.image)
-    .unwrap();
+    .await;
+    let saved_directories = directory_snapshots::capture(
+        &client,
+        &public,
+        &host,
+        &config,
+        (instance, named_application, idle_application),
+        &provider,
+    )
+    .await;
+    cf::set_directory_capture(&project, false);
+    cf::deploy(
+        &project,
+        &state,
+        &admin,
+        account,
+        "directories-stable",
+        &replacement_image,
+        [&image, &replacement_image],
+    )
+    .await;
+    directory_snapshots::cross_restore(
+        &client,
+        &public,
+        &host,
+        &config,
+        (instance, named_application, idle_application, saved.id),
+        &provider,
+        &saved_directories,
+    )
+    .await;
+    let cleanup_images = {
+        let db = ControlDb::open_readonly_wal_aware(&data.join("control.sqlite"), 1000).unwrap();
+        let authority = ContainerAuthority::new(&db);
+        [saved.image, saved.unnamed_image]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|image| authority.image(instance, &image).unwrap())
+            .collect::<Vec<_>>()
+    };
     process.stop().await;
     process.restart(&config, &log);
     platform_process::ready(&client, admin.parse().unwrap(), &mut process).await;
@@ -665,6 +713,16 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
         instance,
         named_application,
         saved,
+    )
+    .await;
+    directory_snapshots::restore_after_restart(
+        &client,
+        &public,
+        &host,
+        &config,
+        instance,
+        (named_application, idle_application),
+        saved_directories,
     )
     .await;
     named_images::assert_images(&client, &public, &host, [&image, &replacement_image]).await;
@@ -699,13 +757,15 @@ async fn ordinary_sdk_native_execution_code_deploy_rollout_and_restart_use_real_
         );
     }
     process.stop().await;
-    eprintln!(
-        "p23-owned-image-cleanup={}",
-        json!({
-            "config": format!("sha256:{}", hex::encode(cleanup_image.config_sha256)),
-            "diffIds": cleanup_image.diff_ids.iter()
-                .map(|id| format!("sha256:{}", hex::encode(id)))
-                .collect::<Vec<_>>()
-        })
-    );
+    for cleanup_image in cleanup_images {
+        eprintln!(
+            "p23-owned-image-cleanup={}",
+            json!({
+                "config": format!("sha256:{}", hex::encode(cleanup_image.config_sha256)),
+                "diffIds": cleanup_image.diff_ids.iter()
+                    .map(|id| format!("sha256:{}", hex::encode(id)))
+                    .collect::<Vec<_>>()
+            })
+        );
+    }
 }

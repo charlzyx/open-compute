@@ -24,57 +24,53 @@ use crate::run::{
     listener_plan, run_kv_maintenance, run_platform_with, update_local_object_storage_health,
 };
 use crate::runtime_bridge::WorkerdTransport;
-use crate::scheduler::SchedulerService;
 use crate::workers_http::WorkerApiState;
-use axum::Json;
-use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
 use clap::CommandFactory;
 use open_compute_core::config::SecretReference;
 use open_compute_core::{
     ComponentName, ComponentState, ErrorCode, MetricsConfig, PlatformStatus, ReadinessReason,
-    SchedulerConfig, SchedulerKind, SchedulerPoolState, SecretString,
+    SchedulerKind, SchedulerPoolState, SecretString,
 };
-use open_compute_runtime::GenerationAuthRegistry;
 use open_compute_runtime::supervisor::{SupervisorSnapshot, SupervisorState};
 use open_compute_storage::data_dir::DataDir;
 use open_compute_storage::scheduler::{SchedulerStore, SchedulerSummary, inspect_scheduler_db};
-use open_compute_workers::{
-    BundleLimits, CanonicalBundle, CreateVersionOutcome, CreateVersionRequest, ModuleInput,
-    ModuleType, ProductPromotionCoordinator, ProductPromotionRequest, QueueConsumerInput,
-    RuntimeValidator, ValidationCandidate, VersionController, VersionPins,
-};
+use open_compute_workers::{BundleLimits, VersionPins};
 use sha2::Digest;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Proc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt;
 
-#[derive(Clone)]
-struct FakeCustomEventResponses {
-    queue: Arc<Mutex<serde_json::Value>>,
-    cron: Arc<Mutex<serde_json::Value>>,
-}
-
-async fn fake_queue_custom_event(
-    State(responses): State<FakeCustomEventResponses>,
-) -> Json<serde_json::Value> {
-    Json(responses.queue.lock().unwrap().clone())
-}
-
-async fn fake_cron_custom_event(
-    State(responses): State<FakeCustomEventResponses>,
-) -> Json<serde_json::Value> {
-    Json(responses.cron.lock().unwrap().clone())
+// SIGTERM reaches every daemon listener in a process, including other tests.
+#[cfg(unix)]
+async fn run_signal_test_in_child(test: &str) -> bool {
+    const MARKER: &str = "OPEN_COMPUTE_SIGNAL_TEST_CHILD";
+    if std::env::var(MARKER).as_deref() == Ok(test) {
+        return false;
+    }
+    let status = tokio::time::timeout(
+        Duration::from_secs(180),
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(MARKER, test)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .expect("isolated signal test deadline")
+    .unwrap();
+    assert!(status.success(), "isolated signal test failed: {test}");
+    true
 }
 
 fn write_config(dir: &Path, extra: &str) -> PathBuf {
@@ -101,12 +97,12 @@ prefix = "system/"
     let toml = format!(
         r#"
 [auth]
-deployer_auth = {{ file = "{deployer_auth}" }}
-read_only_auth = {{ file = "{read_only_auth}" }}
+deployer_auth = {{ file = '{deployer_auth}' }}
+read_only_auth = {{ file = '{read_only_auth}' }}
 
 [data]
-path = "{data_dir}"
-master_key_file = "{master_key_file}"
+path = '{data_dir}'
+master_key_file = '{master_key_file}'
 {object_storage}
 [cache]
 max_bytes = 1048576
@@ -203,8 +199,9 @@ impl SnapInit for SupervisorSnapshot {
             config_digest: String::new(),
             startup_id: None,
             last_suspicion: None,
-            token_fingerprint: None,
-            listen_port: None,
+
+            ingress_socket: None,
+            ingress_endpoint: None,
         }
     }
 }
@@ -248,16 +245,18 @@ fn encode_master_key(bytes: &[u8; 32]) -> String {
 }
 
 fn write_mode(path: &Path, contents: &str, mode: u32) {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .unwrap();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(mode);
+    let mut f = options.open(path).unwrap();
     f.write_all(contents.as_bytes()).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(not(unix))]
+    let _ = mode;
 }
 
 fn admin_reference(file: Option<&Path>) -> SecretReference {
@@ -335,8 +334,8 @@ endpoint = "{endpoint}"
 region = "us-east-1"
 bucket = "open-compute"
 force_path_style = true
-access_key_id_file = "{ak}"
-secret_access_key_file = "{sk}"
+access_key_id_file = '{ak}'
+secret_access_key_file = '{sk}'
 verify_tls = true
 prefix = "system/"
 max_retries = 1
@@ -413,8 +412,7 @@ pub(crate) async fn initialized_worker_http_fixture() -> (
         loaded.config.cache.max_artifact_bytes,
     )
     .unwrap();
-    let transport =
-        WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None)));
+    let transport = WorkerdTransport::new(Arc::new(Mutex::new(None)));
     let observability_store = Arc::new(
         open_compute_storage::observability::ObservabilityStore::open(
             &storage.data_dir().ensure_observability_db().unwrap(),
@@ -431,20 +429,6 @@ pub(crate) async fn initialized_worker_http_fixture() -> (
         loaded.config.observability.clone(),
         Arc::new(MetricsRegistry::new(&loaded.config.metrics, "test", "workerd").unwrap()),
     );
-    let scheduler = Arc::new(
-        SchedulerStore::open(
-            &storage.data_dir().ensure_scheduler_db().unwrap(),
-            loaded.config.data.sqlite_busy_timeout_ms,
-            1,
-            storage.identity().instance_id,
-        )
-        .unwrap(),
-    );
-    let promoter = Arc::new(crate::p2_3_promotion::P23PromotionCoordinator::new(
-        storage.clone(),
-        scheduler,
-        Duration::from_millis(10),
-    ));
     let api = WorkerApiState::new(
         storage.clone(),
         open_compute_artifacts::ArtifactStore::new(client),
@@ -453,7 +437,6 @@ pub(crate) async fn initialized_worker_http_fixture() -> (
         BundleLimits::default(),
         Duration::from_millis(10),
     )
-    .with_product_promoter(promoter)
     .with_observability(observability);
     assert!(format!("{api:?}").contains("WorkerApiState"));
     assert_eq!(
@@ -475,15 +458,13 @@ mod p7_script_tails_and_empty_telemetry_follow_the_fixed_v4_contract;
 
 mod v4_asset_upload_auth_integrity_and_failed_script_creation_are_closed;
 
-mod p2_3_promotion_is_idempotent_preserves_pause_and_resumes_an_interrupted_update;
-
 mod initialized_basic_doctor_is_read_only_and_head_only;
 
 mod initialized_local_doctor_reports_backend_specific_checks;
 
 mod doctor_reports_key_mismatch_and_env_only_key;
 
-mod doctor_rejects_future_schema_and_sha256_symlink_and_corrupt_cache;
+mod doctor_rejects_future_schema_and_corrupt_cache;
 
 mod fail_after_stages_release_lock_and_ports;
 
@@ -497,6 +478,7 @@ mod full_doctor_reports_object_storage_canary_failure_without_leaking_objects;
 
 mod run_startup_failure_matrix_releases_owned_resources;
 
+#[cfg(unix)]
 mod run_real_workerd_with_separate_admin_listener_and_maintenance_tick;
 
 mod worker_artifact_gc_skips_when_final_reference_snapshot_fails;
@@ -505,13 +487,11 @@ mod reused_old_artifact_commit_precedes_gc_reference_snapshot;
 
 mod kv_maintenance_gc_skip_checkpoint_and_corruption_isolation;
 
+#[cfg(unix)]
 mod run_real_workerd_on_merged_listener_serves_status_and_shuts_down;
-
-#[path = "p2_3_route_epoch_tests.rs"]
-mod p2_3_route_epoch_tests;
-
-#[path = "p2_3_cron_generation_tests.rs"]
-mod p2_3_cron_generation_tests;
 
 #[path = "instance_registry_validation_matrix.rs"]
 mod instance_registry_validation_matrix;
+
+#[cfg(unix)]
+mod queue_cron_dispatch_and_operator_controls;

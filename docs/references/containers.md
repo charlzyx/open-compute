@@ -3,17 +3,29 @@
 Containers 使用独立的 operator-owned Docker Broker。`ocd` 保存镜像、application target 和 execution lease；
 Broker 执行受限的 Docker 操作。`ocd` 不启动 Docker 或 Broker，不在启动或请求路径构建、拉取镜像。
 
-当前 [P23](../implemented/p23-cloudflare-containers.md) 已接入基础 13 个 Docker operation family；产品验收状态由结果页记录。
+当前 [P23](../implemented/p23-cloudflare-containers.md) 已实现固定 65 项 API、完整快照与目录恢复。
+2026-10-23（UTC），R22 输入通过三项真实产品用例、coverage 与最终 Gate 子进程，以及三宿主候选包检查。
+最终 Gate 外层守卫失败与独立摘要补证分别保留；正式 tag 工作流与公开发布尚未执行。
+以下按日期保留的记录不覆盖本段当前状态；完整原始证据与限制由 P23 结果页记录。
 当前全量验收目标包含 snapshot capture、snapshot restore 和 `setInactivityTimeout()`。
-R20 的 workspace coverage 和最终 Gate 已通过；完整成员资格仍为 `blocked`。
+2026-10-20（UTC），R21 输入下的 Linux ARM64 coverage 和最终 Gate 已通过。
+同日，macOS ARM64 的当前 P23 两项真实产品用例均通过。
+原完整 macOS 批次与两个失败目标的分批复验分别保留，详见 [P23 结果](../implemented/p23-cloudflare-containers.md)。
+固定 65 个成员的编译用例与真实容器用例已登记；发行验收仍待完成。
 这些 stable 成员属于兼容目标，不属于 experimental。
 正式 workerd 输入由 [`workerd.lock.json`](../../packages/runtime/workerd.lock.json) 拥有。
 Provider 资格、产品 Gate 与成员资格是不同证据。
+产品验收前，应确认 Provider 合同接口返回成功，且摘要与资格输入相同。
+进程身份和 Engine 库存相同，不足以证明 Provider 仍可用。
 原版 SDK 的 HTTP 场景不验证 TCP、WebSocket 或 HTTPS 拦截行为。
 当前 types 固定为 `@cloudflare/workers-types@5.20260930.2`，Container 清单有 65 个稳定成员。
 成员包括方法、属性和参数类型，不是 65 个方法。
+2026-10-21，用户确认保留完整 65 项，并补齐九个目录成员的真实恢复能力。
+验收依据是固定类型、匹配版本的上游 API 和本地真实行为。
+托管实测用于发现差异，不要求逐项复刻，也不替代本地权限、持久化和产品测试。
+`snapshotDirectory()` 的创建入口仍保留实验开关；这不免除稳定目录恢复字段的实现和验收。
 旧 64 项清单包含 `snapshotDirectory()`；当前 stable types 已移除该方法，并新增 `images` 与 `inspect()`。
-当前 capability manifest 保留 `blocked`，直到成员证据与产品验收齐备。
+当前 capability manifest 声明这 65 个成员的 API 实现范围，不声明完整发行验收通过。
 实现结果与验证记录由 [P23](../implemented/p23-cloudflare-containers.md) 拥有。
 
 ## Provider 前提
@@ -161,17 +173,26 @@ ocd container-broker --broker-config /etc/open-compute/container-broker.toml
 
 该命令以前台独立进程运行。operator 管理其启动和退出；普通 `ocd run` 不 supervise Broker。
 `state_dir` 是必填的持久私有目录，mode 为 `0700`，由一个 Broker 独占。
-它只保存凭据写入和 proxy 删除的非 secret pending marker；操作结果未知时，重启后仍拒绝该 lease 的新授权。
+它保存凭据写入、proxy 删除和目录暂存的非 secret pending marker。
+操作结果未知时，重启后仍拒绝该 lease 的新授权。
 确认两个容器均已删除后才清除 marker。不要把该目录作为可删除 cache。
-缺少 sidecar 或资格检查失败时，Broker 只提供诊断合同，拒绝 mutation。
+未配置 sidecar 或资格结果为 `qualified = false` 时，Broker 只提供诊断合同，拒绝 mutation。
 诊断合同中的 `qualified = false` 不授权 Worker upload 或 Container start。
+资格检查返回错误时，Broker 退出，不提供合同。
+Broker 并行核对 sidecar 对缺失或错误凭据的拒绝。
+12 个响应均应为 HTTP 401。
+每个鉴权请求的期限为 3 秒，整次 sidecar 资格检查的期限为 30 秒。
+Broker 的 sidecar 资格失败事件记录固定阶段和整体期限标记。
+事件不含凭据或上游异常。
 `exec_helper_volume` 与 `exec_helper_sha256` 是必填输入。
-operator 应从固定 sidecar image 中复制 `/opt/open-compute/exec/helper`，预先建立 helper volume。
+operator 应从固定 sidecar image 中复制 `/.open-compute-exec/helper`，预先建立 helper volume。
 volume 只能使用 local driver，不能指定 driver options。
 volume 应包含与 sidecar image 和 helper SHA-256 匹配的两个 label：
 `dev.open-compute.exec-helper.image` 和 `dev.open-compute.exec-helper.sha256`。
 Broker 核对 volume metadata、实际挂载、可执行文件字节和 SHA-256。
-主容器只读挂载 helper volume；sidecar 不挂载此 volume。
+主容器将 helper volume 只读挂载到根目录下的 `/.open-compute-exec`。
+main、exec 和目录 helper 入口拒绝符号链接或可写文件系统。
+该路径不能通过移动可写父目录来替换；sidecar 不挂载此 volume。
 Broker 不自动创建或修复此输入，也不在 execution 终止时删除此输入。
 快照不保存此挂载中的文件。
 `max_image_bytes` 同时限制 registry staging、压缩与解压后的 image graph，以及 Docker-save transport。
@@ -208,10 +229,8 @@ openFiles = 1024
 前者限制快照数量，范围为 1–100000；后者限制保留字节，范围为 1–9223372036854775807。
 
 应用使用固定 cf、官方 Vite 插件和 `@cloudflare/containers`，配置方式见 [P23 标准配置](../implemented/p23-cloudflare-containers.md#51-标准配置)。
-2026-10-13，固定 `@cloudflare/config@0.23.0` 的绑定类型要求 `worker` 字段。
-仓库补丁按该 [官方配置转换器](https://github.com/cloudflare/workers-sdk/tree/main/packages/config) 的 `config.name` 比较目标 Worker。
-同 Worker 绑定省略 `script_name`；跨 Worker 绑定保留该字段，仍受官方跨 Worker 容器校验限制。
-转换回归见 `test/cf-config.test.mjs`；该补丁不增加跨 Worker 容器能力。
+cf 1.0.0-rc.7 使用的 `@cloudflare/config@1.0.0-rc.5` 要求 DO 绑定声明 `worker`。
+上传的 `script_name` 可以是当前 Worker 名称。版本响应以 `namespace_id` 标识本地 DO 命名空间。
 cf 在开发者侧构建和上传镜像。平台验证完整 OCI graph，将 tag 解析为不可变 digest，保存离线 artifact。
 SQLite 同时保存配置 digest 和有序的 layer diff IDs；最多 128 个，每个为 32 bytes。
 application create/update 只验证已准入镜像并提交 target，不导入 Engine，也不启动容器。
@@ -236,7 +255,8 @@ named images 边界见 [Scheduling Policies](https://developers.cloudflare.com/c
 
 ## 快照持久化与回收（验收中）
 
-本节说明当前源码的快照流程，不代表正式 runtime pin 或产品 Gate 已通过。
+本节定义当前本地快照流程；R21 的真实产品结果和原始报告由 [P23](../implemented/p23-cloudflare-containers.md) 记录。
+该结果不证明全部 65 个成员或正式发行资格。
 官方快照合同见 [Snapshots](https://developers.cloudflare.com/containers/guides/snapshots/)，于 2026-10-12 核对。
 快照保存文件系统，不保存内存、进程或挂载文件系统。
 快照只能在同一 application 和原始镜像版本内恢复，可跨 Durable Object 使用。
@@ -281,8 +301,50 @@ SQLite 单独保存 `image_size`；`artifact_size` 继续用于 artifact 校验�
 Engine 保留已导入的镜像缓存；快照到期或 application 删除不会回收这些镜像。
 snapshot 配额和 lease 的 `cleanupComplete` 不计入或回收 Engine 镜像缓存。
 operator 应单独预算 Engine 磁盘，并回收已不用的镜像缓存。
-托管结果尚未确定完整计量公式；该成员的兼容性保持 `blocked`。
-新增产品断言核对持久化大小、新快照镜像的 Engine 大小和重启后的同一数值，尚未执行。
+托管结果尚未确定完整计量公式；该差异保留为诊断，不作为 API 验收门槛。
+当前 P23 产品用例已核对持久化大小、新快照镜像的 Engine 大小和重启后的同一数值。
+这些本地不变量不证明托管计量公式相同。
+
+### 目录恢复实现状态（验收中）
+
+目录恢复清单包含备份 ID 和容器内的目标路径；不含备份 ID 的项表示新建空目录。
+平台在同一 SQLite 事务中校验清单、预留执行并冻结清单。
+平台拒绝根目录、重复目标路径、其他应用的备份、整容器备份和已过期的备份。
+已有执行保留其目录备份，daemon 重启和备份过期不解除该引用。
+停止中的执行、旧执行标识和旧对象权限不能取得恢复输入。
+应用删除期间，artifact 回收也保留存活执行使用的目录备份。
+
+目录捕获服务和存储回归覆盖 `default` 与 `durable_object` 两种调度策略。
+整容器快照的策略限制不变。
+2026-10-21（UTC），Linux ARM64 的实际 Engine fixture 验证了独立目录挂载。
+恢复后的文件内容、UID、GID、mode、硬链接和相对符号链接均保留。
+目录与根文件系统共用 32 MiB 的 XFS project quota；根文件截断后，目录可使用释放的容量。
+整容器 export 不含目录挂载中的文件。
+
+目录 helper 只接收固定路径，不接收租户提供的宿主路径或 project ID。
+helper 在租户启动前，将空卷加入根文件系统的 project；helper 不增加 Linux capability。
+helper 拒绝符号链接、非空目录、其他文件系统和已有 project 的目录。
+XFS 允许文件所有者改写 project 属性；仅移除 `CAP_SYS_ADMIN` 不能守住限额。
+主进程与 exec 入口因此叠加 seccomp 过滤，并同步到全部线程。
+过滤拒绝 `FS_IOC_FSSETXATTR` 和两种 ABI 的 `FS_IOC_SETFLAGS`；租户不能移除 project 或继承标志。
+其他 ioctl 继续受原 Docker profile 约束。
+
+目录归档解码器验证完整 OCI artifact，只输出唯一一层的原始 tar，不向宿主目录解包。
+Broker 在注册时冻结目标路径、tar 摘要和字节数；本地上传不能改写该清单。
+Broker 校验 tar、摘要和大小，然后将归档追加到每个执行独有的匿名文件。
+归档通过偏移量区分；目录数量不会增加暂存文件描述符的数量。
+所有目录归档的总大小不能超过 `max_image_bytes`。
+追加前的持久 marker 保留取消或部分写入的隔离；失败后不能继续启动。
+停止和清理释放匿名文件；重启不信任已丢失的暂存数据。
+
+这些字段使用 Broker 私有协议 v4；旧合同在 consumer 预检时被拒绝。
+候选源码已接入 `directorySnapshots` 的权限校验、冻结清单、归档传输和实际挂载。
+Linux ARM64 Broker 已通过真实目录恢复、重复恢复和重启恢复检查。
+R22 workerd 通过现有回调传递目录参数，私有 Container 协议为 v4。
+正式 pin 已更新为 R22；四个平台构建、发布和十个资产的校验均已完成。
+R22 真实普通容器用例已覆盖公开目录 API。
+完整 coverage、最终 Gate 用例和三宿主发行包的独立状态由 [P23](../implemented/p23-cloudflare-containers.md) 记录。
+当前证据和后续验收由 [P23](../implemented/p23-cloudflare-containers.md) 记录。
 
 ### CF 对比证据与冲突
 
@@ -337,7 +399,12 @@ application 删除不证明 snapshot 字节已回收或计费停止。
 删除 application 后的 snapshot 保留行为未确定。
 证据标识为 `inspect-image-controlled-19-preparation/hosted-observations-review.json`。
 
-当前文档与托管结果存在两项未解决的运行行为冲突，兼容性声明保持 `blocked`：
+### 已接受的快照兼容性差异
+
+2026-10-21（UTC），用户接受以下两项差异。
+平台按已合并的上游 API 改动和官方明确写出的恢复语义实现。
+两项差异不再阻止本次验收或发行资格；本地功能和其余必需检查仍需通过。
+下表保留官方文档和托管观察的不同结果。
 
 | 行为                             | 官方来源（文档更新于 2026-09-30） | 2026-10-12 托管结果             | 当前实现                                     |
 | -------------------------------- | --------------------------------- | ------------------------------- | -------------------------------------------- |
@@ -347,7 +414,20 @@ application 删除不证明 snapshot 字节已回收或计费停止。
 文档来源为 [Durable Object Container API](https://developers.cloudflare.com/containers/api/durable-object-container/)。
 固定 types 为 `@cloudflare/workers-types@5.20260930.2`。
 匹配 upstream workerd revision 为 `d99bc6b777e35d72d71c2f1fe2fd1db53284528a`。
+2026-09-21（UTC），上游 [PR #7453](https://github.com/cloudflare/workerd/pull/7453) 将 `snapshotContainer()` 的选项改为可省略。
+固定 R22 的上游基线包含该修复；修复不含 compatibility date 分支。
+该版本行为与已保留的托管成功观察一致，官方 API 文档仍声明选项必填。
+官方作者在 PR 中确认，可省略选项是原始 API 设计意图。
+平台允许 `snapshotContainer()` 和 `snapshotContainer({})`；不复刻文档所述的省略参数错误。
+
+2026-09-30（UTC），官方 [文档 PR #33825](https://github.com/cloudflare/cloudflare-docs/pull/33825) 明确说明恢复后的空字符串。
+`inspect().image` 表示传给 `start()` 的镜像引用；快照恢复没有传入该引用。
+平台因此返回 `""`，不生成或推测托管环境的 registry 引用。
+托管非空引用的来源、生成公式及可比较范围没有明确对照，保留为未知。
+
+接受范围仅限这两个可观察结果，不免除文件内容、权限、隔离、跨 DO 恢复和重启测试。
 平台不按环境切换上述行为，也不增加兼容分支。
+历史来源冲突和失败记录保留；后续验收采用本节已接受的规则。
 
 官方文档另已说明 exec stream 的类型与运行值差异。
 固定 types 将 `stderr` 声明为 `ReadableStream \| null`。
@@ -375,6 +455,12 @@ application 删除不证明 snapshot 字节已回收或计费停止。
 调查未取得可供 stable startup 恢复的合法目录句柄；九个目录成员继续保持 `blocked`。
 该结论只覆盖已查公开来源，不证明私有 API 或账号开关不存在。
 调查记录为 `.temp/p23-full64/directory-stable-input-investigation/report.json`。
+
+2026-10-20（UTC），只读复核补充了上游变更依据。
+上游于 2026-09-01（UTC）合入 [PR #7123](https://github.com/cloudflare/workerd/pull/7123)。
+该改动将 `snapshotDirectory()` 放回实验开关，并从稳定声明中移除该方法。
+固定 R21 的上游基线包含该改动；稳定声明仍保留九个目录快照和恢复成员。
+该来源不替代合法稳定句柄和正向恢复验收。
 
 2026-10-12，启动环境变量探针确认非空名称可包含 ASCII 字母、数字、下划线、点和连字符。
 257 字符名称启动成功；Unicode 和空名称被 `monitor()` 拒绝。
@@ -440,7 +526,8 @@ exec 的退出码应来自目标进程；helper 意外退出不能证明目标�
 目标进程退出后，后代进程仍可继续输出。
 `exitCode` 应在目标进程退出后完成；`output()` 应等待输出流结束。
 新增 helper 的源码、正式 runtime pin、Provider 资格和产品回归须使用同一组输入。
-当前 helper 改动尚未完成这些验收。
+R21 当前输入已完成 helper、Provider 资格与 P23 真实产品回归。
+该轮尚未完成 stable API 成员验收；当时输入和原始报告见 [P23 结果](../implemented/p23-cloudflare-containers.md)。
 
 2026-10-12，维护中的 P23 场景新增独立对象的 exec 生命周期回归。
 回归核对真实子进程 PID，并在子进程退出后才释放后代进程的输出屏障。
@@ -448,7 +535,8 @@ exec 的退出码应来自目标进程；helper 意外退出不能证明目标�
 回归还删除该测试容器中的 `/bin/sh`，再以 `65534:65534` 在不可写目录执行程序。
 该输入使用官方文档要求的完整 `uid:gid`，回归同时核对 UID 和 GID。
 最后，回归要求 `destroy()` 中断仍活跃的 exec 输出，并核对 Broker 的正向清理证明。
-两个 strict TypeScript 检查与官方 cf build 均成功退出；真实产品执行仍待正式 R15 输入。
+该批当时通过两个 strict TypeScript 检查和官方 cf build；当时的真实产品仍待正式 R15 输入。
+后续 R21 产品结果见 [P23 结果](../implemented/p23-cloudflare-containers.md)。
 
 P23 场景还包含真实 HTTPS 和 WebSocket 断言。
 HTTPS 客户端使用注入 CA，并验证主机名、请求、响应和 EOF。
@@ -459,13 +547,26 @@ named images 回归使用两个已准入的镜像，并核对 Version 声明、g
 该回归核对显式 image 的实际输出，以及默认 Lite、自定义资源和字符串 Lite 的资源证明。
 自定义资源为 `0.03125` vCPU、`128` MiB 内存和 `1000` MB 磁盘。
 三项数值都不同于 Lite，回归逐项核对 SQLite 和 Engine 的资源配置。
+这些数值仅为本机资源映射的回归输入。
+2026-10-20（UTC）复核的 [Cloudflare 托管限制](https://developers.cloudflare.com/containers/platform/limits/)要求自定义规格至少使用 1 vCPU。
+同一文档要求每 vCPU 至少配置 3 GiB 内存。
+本机夹具的成功不证明同一组数值可用于托管环境。
+2026-10-21（UTC）的五次托管对照确认了有限差异。
+前后两次 `1` vCPU、`3072` MiB、`4000` MB 均启动成功。
+本机组合、仅降低 CPU 至 `0.03125`、仅降低内存至 `128` MiB 均返回 readiness `Error`。
+另外两项资源在单字段对照中保留前后成功值。
+这些结果不确定具体校验谓词、完整下限或实际分配量。
+本机资源映射的成功不证明相同输入可用于托管环境。
+
 独立 DO 回归验证主进程数值信号 `10` 和 `34`、monitor 退出码、destroy 原因身份和 exec kill。
 快照回归直接读取持久化 artifact，核对字节数与 SHA-256。
 daemon 重启后，回归再次读取并核对同一 artifact。
 两次恢复后，回归复用 verified cache，扫描 OCI 的唯一 rootfs 层。
 回归拒绝 exec helper 文件、symlink、hardlink 和指向 helper 的 hardlink。
 该检查不另存 rootfs 或复制完整 artifact 到内存。
-这些产品断言尚未执行，不代表相应成员已通过验收。
+上述已维护的产品断言已通过 R21 输入的 Linux ARM64 整轮验证。
+macOS ARM64 的当前两项 P23 产品用例也已通过。
+这些结果不代表完整 65 成员资格通过。
 
 ## 日志设置
 
@@ -495,7 +596,7 @@ DO 重建后，旧 timeout 配置失效；构造函数可重新设置 timeout。
 未设置 timeout 时，本地候选采用现有 Actor 的 10 秒空闲间隔，不声明 CF 的默认时长等于 10 秒。
 timer 到期后，原生控制事件先登记 stop intent，再等待 Broker 的正向清理证明。
 未知停止结果仍占用容量。
-原生专项回归已通过；正式 pin 和完整产品验收尚未通过。
+该轮原生专项回归已通过；当时尚未完成正式 pin 和完整产品验收。
 
 2026-10-12，托管探针分别设置 1 秒和 120 秒 timeout。
 客户端连续 90.001 秒不向 Worker 发请求，也不调用 `ctx.abort()`。
@@ -537,7 +638,8 @@ rollout 将 grace 0 传给 Broker；停止意图持久化，重启后继续同�
 rolling rollout 请求在 `steps` 与 `step_percentage` 中选一项，同时提供或同时省略均拒绝。
 `step_percentage` 只接受 5、10、20、25、50、100；平台将每步增量规范为累计百分比，终点为 100。
 例如 25 产生 `[25, 50, 75, 100]`，100 产生 `[100]`。
-固定 `cf@1.0.0-beta.12` 的 deploy producer 在 immediate 模式发送 `step_percentage: 100`。
+历史记录中的 `cf@1.0.0-beta.21` 在 immediate 模式发送 `step_percentage: 100`。
+[当前 rc.7 记录](../../test/conformance/fixtures/containers-cf-wire.json)覆盖的是 `full_auto`，其 `steps` 为 10% 和 100%。
 字段语义见 [Rollout create API](https://developers.cloudflare.com/api/resources/containers/subresources/applications/subresources/rollouts/methods/create/)，于 2026-10-11 核对。
 规范后的步骤仍由同一事务匹配 live target、冻结 cohort；不增加 manual 或 new_instances rollout。
 
@@ -548,3 +650,11 @@ rolling rollout 请求在 `steps` 与 `step_percentage` 中选一项，同时提
 
 应用容器可以访问宿主允许的 IP 网络。单机部署不承诺阻止 provider 网络直连容器，也不承诺每个容器独立 VM。
 平台控制 API、原生回调和 engine socket 仍各自验证权限；出站 IP capability 继续拒绝宿主 Unix socket。
+
+## 公开管理面与 SDK
+
+生成器将固定 cf 使用的 13 条 Container 管理路由投影到 `ocd capabilities --json`，并标注 `OC-CONTAINERS-MGMT-001`。
+路由包含 application、账号上限、镜像准备、registry credential、rollout 与实例观察。
+固定 `cloudflare@7.5.0` 的生成 facade 提供已选入 OpenAPI 子集的 10 条路由。
+[SDK surface](../../packages/sdk/surface.json)登记另外 3 条只由 cf 观察的读取路由为排除项。应用使用固定 cf 部署流程。
+Dashboard 尚无独立的 Container 管理页。65 项 tenant runtime API 与上述管理面分别验收。

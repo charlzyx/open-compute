@@ -6,7 +6,6 @@ pub(super) struct DaemonPlan {
     pub(super) root: std::path::PathBuf,
     pub(super) scope: ServiceScope,
     pub(super) registry: InstanceRegistry,
-    pub(super) manifest_digest: Option<String>,
     pub(super) records: Vec<InstanceRecord>,
     pub(super) credentials: Vec<daemon_control::RegisteredTokens>,
 }
@@ -19,11 +18,6 @@ pub(super) async fn clean_stopped_cache(
     id: &InstanceId,
     dry_run: bool,
 ) -> Result<open_compute_artifacts::CacheCleanReport, PlatformError> {
-    plan.registry.require_unchanged_online(
-        plan.scope,
-        &plan.records,
-        plan.manifest_digest.as_deref(),
-    )?;
     let record = plan
         .records
         .iter()
@@ -56,10 +50,7 @@ impl OfflineInstanceOwner {
         record: &InstanceRecord,
         dry_run: bool,
     ) -> Result<Self, PlatformError> {
-        let loaded = crate::config_load::load_platform_config_from(
-            record.config_path(),
-            std::path::Path::new("/"),
-        )?;
+        let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
         let data = &loaded.config.data;
         if crate::instance_registry::validate_instance_data_path(root, &data.path)?
             != std::path::Path::new(&record.data_path)
@@ -98,20 +89,15 @@ impl OfflineInstanceOwner {
                 "registered instance identity changed",
             ));
         }
-        let (lock, _) = open_compute_runtime::embedded_runtime_lock()?;
-        let (_, target) = lock.current_target()?;
         let lease = data.path.join("runtime/child.lease");
         if dry_run {
-            open_compute_runtime::assert_no_live_orphan(&lease, &target.binary_sha256)?;
-            inspect_extension_orphans(&data.path, &target.binary_sha256)?;
+            open_compute_runtime::assert_no_live_orphan(&lease)?;
+            inspect_extension_orphans(&data.path)?;
         } else {
-            open_compute_runtime::PersistentHostProcess::recover_orphan(
-                &lease,
-                &target.binary_sha256,
-            )?;
+            open_compute_runtime::PersistentHostProcess::recover_orphan(&lease)?;
             if let Some(owner) = &owned {
                 for (_, path) in owner.existing_extension_provider_dirs()? {
-                    open_compute_runtime::PersistentHostProcess::recover_recorded_orphan(
+                    open_compute_runtime::PersistentHostProcess::recover_orphan(
                         &path.join("provider.lease"),
                     )?;
                 }
@@ -144,10 +130,7 @@ impl OfflineInstanceOwner {
     }
 }
 
-fn inspect_extension_orphans(
-    data_path: &std::path::Path,
-    digest: &str,
-) -> Result<(), PlatformError> {
+fn inspect_extension_orphans(data_path: &std::path::Path) -> Result<(), PlatformError> {
     let parent = data_path.join("runtime/extensions");
     match std::fs::symlink_metadata(&parent) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -158,7 +141,7 @@ fn inspect_extension_orphans(
             ));
         }
         Ok(_) => {
-            let _ = open_compute_runtime::open_host_directory_nofollow(&parent)?;
+            let _ = open_compute_runtime::open_host_directory(&parent)?;
         }
     }
     for entry in std::fs::read_dir(&parent).map_err(|_| {
@@ -178,8 +161,8 @@ fn inspect_extension_orphans(
         })?;
         open_compute_core::validate_local_extension_name(&name)?;
         let path = parent.join(name);
-        let _ = open_compute_runtime::open_host_directory_nofollow(&path)?;
-        open_compute_runtime::assert_no_live_orphan(&path.join("provider.lease"), digest)?;
+        let _ = open_compute_runtime::open_host_directory(&path)?;
+        open_compute_runtime::assert_no_live_orphan(&path.join("provider.lease"))?;
     }
     Ok(())
 }
@@ -191,10 +174,7 @@ pub(crate) fn validate_registered_tokens(
     let admin = crate::auth::resolve_admin_auth(&server.admin_auth)?;
     let mut credentials: Vec<daemon_control::RegisteredTokens> = Vec::with_capacity(records.len());
     for record in records {
-        let loaded = crate::config_load::load_platform_config_from(
-            record.config_path(),
-            std::path::Path::new("/"),
-        )?;
+        let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
         let deployer = crate::auth::resolve_bearer_auth(&loaded.config.auth.deployer_auth)?;
         let read_only = crate::auth::resolve_bearer_auth(&loaded.config.auth.read_only_auth)?;
         let conflict = deployer.expose() == read_only.expose()
@@ -252,10 +232,6 @@ pub(super) fn spawn_runtime(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "daemon command coordinates distinct owners"
-)]
 pub(super) fn handle_daemon_command(
     command: &daemon_control::DaemonCommand,
     plan: Option<&mut DaemonPlan>,
@@ -276,6 +252,10 @@ pub(super) fn handle_daemon_command(
         daemon_control::ControlRequest::List => Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
             "list is not a lifecycle command",
+        )),
+        daemon_control::ControlRequest::ShutdownDaemon => Err(PlatformError::new(
+            ErrorCode::ConfigInvalid,
+            "daemon shutdown is handled by the run loop",
         )),
         daemon_control::ControlRequest::CaddyStatus
         | daemon_control::ControlRequest::CaddyReload
@@ -307,11 +287,6 @@ pub(super) fn handle_daemon_command(
             autostart,
             start,
         } => {
-            plan.registry.require_unchanged_online(
-                plan.scope,
-                &plan.records,
-                plan.manifest_digest.as_deref(),
-            )?;
             crate::setup::create_instance(
                 &plan.root,
                 plan.scope,
@@ -346,11 +321,7 @@ pub(super) fn handle_daemon_command(
                 .ok_or_else(|| {
                     PlatformError::new(ErrorCode::InstanceNotFound, "instance is not registered")
                 })?;
-            plan.manifest_digest = plan.registry.remove_online(
-                record,
-                &plan.records,
-                plan.manifest_digest.as_deref(),
-            )?;
+            plan.registry.remove_online(record)?;
             plan.records
                 .retain(|record| record.instance_id != instance_id.as_str());
             if let Some(api) = daemon {
@@ -450,16 +421,7 @@ fn refresh_stopped_instance(
                 "registered identity changed",
             )
         })?;
-    let loaded = crate::config_load::load_platform_config_from(
-        record.config_path(),
-        std::path::Path::new("/"),
-    )?;
-    if loaded.sha256 != record.config_sha256 {
-        return Err(PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "instance config changed while being reloaded",
-        ));
-    }
+    let loaded = crate::config_load::load_absolute_platform_config(record.config_path())?;
     if record.public_base_domain.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -482,10 +444,6 @@ fn refresh_stopped_instance(
     Ok(loaded)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "single daemon lifecycle boundary"
-)]
 fn attach_instance(
     plan: &mut DaemonPlan,
     config_path: &std::path::Path,
@@ -498,8 +456,7 @@ fn attach_instance(
     shutdowns: &mut Vec<watch::Sender<bool>>,
     daemon: Option<&daemon_control::DaemonApi>,
 ) -> Result<(), PlatformError> {
-    let candidate =
-        crate::config_load::load_platform_config_from(config_path, std::path::Path::new("/"))?;
+    let candidate = crate::config_load::load_absolute_platform_config(config_path)?;
     if candidate.config.public_gateway.is_some() && opts.daemon_gateway.is_none() {
         return Err(PlatformError::new(
             ErrorCode::ConfigInvalid,
@@ -509,14 +466,9 @@ fn attach_instance(
     let api = daemon.ok_or_else(|| {
         PlatformError::new(ErrorCode::RuntimeUnavailable, "daemon API is unavailable")
     })?;
-    let (record, digest, credentials) = plan.registry.add_online(
-        plan.scope,
-        config_path,
-        autostart,
-        &plan.records,
-        plan.manifest_digest.as_deref(),
-    )?;
-    plan.manifest_digest = digest;
+    let (record, credentials) =
+        plan.registry
+            .add_online(plan.scope, config_path, autostart, &plan.records)?;
     let id = record.instance_id()?;
     plan.records.push(record.clone());
     plan.records
@@ -569,6 +521,6 @@ fn update_gateway_domain_records(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "daemon_lifecycle_tests.rs"]
 mod tests;

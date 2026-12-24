@@ -5,23 +5,15 @@ async fn dry_run_rejects_downgrade() {
     let temp = TempDir::new().unwrap();
     let bin_dir = temp.path().join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    let binary_path = bin_dir.join("ocd");
+    let binary_path = bin_dir.join(binary_name());
     let current = fake_binary("0.2.0");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&binary_path)
-        .unwrap();
-    file.write_all(&current).unwrap();
-    drop(file);
+    write_executable_file(&binary_path, &current);
     let receipt_path = temp.path().join("ocd/install-receipt.json");
     write_receipt(
         &receipt_path,
         &InstallReceipt {
             schema_version: RECEIPT_SCHEMA_VERSION,
             version: "0.2.0".to_owned(),
-            sha256: hex::encode(Sha256::digest(&current)),
             target: host_target().to_owned(),
             binary_path: binary_path.to_string_lossy().into_owned(),
             method: "manual".to_owned(),

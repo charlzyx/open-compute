@@ -159,11 +159,19 @@ fn storage_config(root: &std::path::Path) -> DataConfig {
 }
 
 fn s3_config(endpoint: &str) -> open_compute_core::S3Config {
+    let (data_path, key_path) = if cfg!(windows) {
+        (r"C:\open-compute", r"C:\open-compute\keys\master.key")
+    } else {
+        (
+            "/var/lib/open-compute",
+            "/var/lib/open-compute/keys/master.key",
+        )
+    };
     PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = '{data_path}'
+master_key_file = '{key_path}'
 
 [storage]
 backend = "s3"
@@ -265,6 +273,6 @@ mod runtime_source_error_mapping_is_stable_and_sanitized;
 
 mod shared_artifact_gc_waits_for_last_version_reference;
 
-mod validation_failure_is_rejected_replayed_and_never_promoted;
+mod idempotency_failure_retries_after_restart_and_success_replays;
 
 mod container_class_validation;

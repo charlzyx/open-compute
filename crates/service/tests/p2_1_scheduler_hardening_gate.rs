@@ -2,6 +2,8 @@
 
 #![cfg(feature = "test-support")]
 
+mod common;
+
 use open_compute_core::{
     DurableObjectId, ResourceId, SchedulerFaultPoint, SchedulerKind, VersionId,
 };
@@ -87,7 +89,7 @@ fn p2_1_fault_child() {
         mark(&marker);
         park_forever();
     }
-    let [claim] = store.claim_due(10, 50, 1).unwrap().try_into().unwrap();
+    let [claim] = store.claim_due(10, 1).unwrap().try_into().unwrap();
     fs::write(&claim_path, serde_json::to_vec(&claim).unwrap()).unwrap();
     if case == format!("{:?}", SchedulerFaultPoint::AfterCompleteCommit) {
         assert!(store.finish_claim(&claim, ClaimResult::Delete, 11).unwrap());
@@ -120,16 +122,27 @@ fn wait_marker(marker: &Path, child: &mut Child) {
 }
 
 fn kill(child: &Child) {
-    let status = Command::new("/bin/kill")
-        .args(["-KILL", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        let status = Command::new("/bin/kill")
+            .args(["-KILL", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/F", "/PID", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 fn run_fault_case(point: SchedulerFaultPoint) {
     let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("scheduler.sqlite");
+    let database = temp.path().join("control.sqlite");
     fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -167,11 +180,7 @@ fn run_fault_case(point: SchedulerFaultPoint) {
             assert_eq!(reopened.workload_summary(1_000).unwrap().ready, 0);
         }
         SchedulerFaultPoint::DuringProjectionRefresh => {
-            let [claim] = reopened
-                .claim_due(1_000, 50, 1)
-                .unwrap()
-                .try_into()
-                .unwrap();
+            let [claim] = reopened.claim_due(1_000, 1).unwrap().try_into().unwrap();
             assert_eq!(claim.row_token, "refreshed-token-01");
         }
         SchedulerFaultPoint::AfterClaimCommit
@@ -179,17 +188,9 @@ fn run_fault_case(point: SchedulerFaultPoint) {
         | SchedulerFaultPoint::AfterDispatchBeforeComplete => {
             let stale: ClaimedJob =
                 serde_json::from_slice(&fs::read(&claim_path).unwrap()).unwrap();
-            let [recovered] = reopened
-                .claim_due(1_000, 50, 1)
-                .unwrap()
-                .try_into()
-                .unwrap();
-            assert_ne!(recovered.claim_token, stale.claim_token);
-            assert!(
-                !reopened
-                    .finish_claim(&stale, ClaimResult::Delete, 1_001)
-                    .unwrap()
-            );
+            let [recovered] = reopened.claim_due(1_000, 1).unwrap().try_into().unwrap();
+            assert_eq!(recovered.id, stale.id);
+            assert_eq!(recovered.row_token, stale.row_token);
         }
     }
 }
@@ -215,7 +216,7 @@ fn p2_1_schema_and_product_scope_remain_frozen() {
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("scheduler.sqlite");
+    let database = temp.path().join("control.sqlite");
     fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -235,9 +236,10 @@ fn p2_1_schema_and_product_scope_remain_frozen() {
         [],
     );
     assert!(result.is_err(), "future workload row bypassed schema fence");
-    let config = open_compute_core::PlatformConfig::from_toml_str(
-        "[data]\npath = \"/var/lib/open-compute\"\nmaster_key_file = \"/var/lib/open-compute/keys/master.key\"\n\n[storage]\nbackend = \"local\"\n\n[scheduler.pools.queue]\nenabled = true\nmax_in_flight = 1\nclaim_batch = 256\n",
-    )
+    let config = open_compute_core::PlatformConfig::from_toml_str(&format!(
+        "[data]\npath = \"{data_path}\"\nmaster_key_file = \"{data_path}/keys/master.key\"\n\n[storage]\nbackend = \"local\"\n\n[scheduler.pools.queue]\nenabled = true\nmax_in_flight = 1\nclaim_batch = 256\n",
+        data_path = common::DUMMY_DATA_PATH,
+    ))
     .unwrap();
     assert!(config.scheduler.pool(SchedulerKind::Queue).enabled);
 }

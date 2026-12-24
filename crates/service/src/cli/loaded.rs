@@ -125,7 +125,7 @@ pub(super) async fn run_loaded(
                 .as_ref()
                 .map(|_| gateway_config(&loaded, scope, registry))
                 .transpose()?;
-            let report = Box::pin(doctor_report(&loaded, mode, gateway.as_ref())).await;
+            let report = Box::pin(doctor_report(&loaded, mode, scope, gateway.as_ref())).await;
             report.write(stdout, json)?;
             if report.failed() {
                 Ok(ExitCode::from(ExitClass::Doctor.code()))
@@ -243,7 +243,10 @@ pub(super) async fn run_loaded(
             let registry = InstanceRegistry::production()?;
             registry.get_by_config_scope(scope, &loaded.path)?;
             let server = registry.server_config(scope)?;
-            let result = Box::pin(create_support_bundle(&loaded, &output, &server)).await?;
+            let result = Box::pin(create_support_bundle_for_scope(
+                &loaded, &output, &server, scope,
+            ))
+            .await?;
             let human = format!("SUPPORT_BUNDLE_OK {}", result.output);
             write_result(&result, stdout, json, &human)?;
             Ok(ExitCode::from(ExitClass::Ok.code()))
@@ -268,6 +271,7 @@ pub(super) async fn run_loaded(
         | Command::Docs { .. }
         | Command::Capabilities { .. }
         | Command::Run
+        | Command::Portable { .. }
         | Command::Instances { .. }
         | Command::Start
         | Command::Stop

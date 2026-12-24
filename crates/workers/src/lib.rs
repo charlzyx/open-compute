@@ -1,7 +1,5 @@
 //! P0.2 Workers control/data-plane contracts.
 
-#![deny(missing_docs)]
-
 pub mod ai_search;
 pub mod assets;
 pub mod bundle;
@@ -46,7 +44,6 @@ pub use descriptor::{
     BuiltinBindingDescriptorV1, CacheEntrypointPolicyV1, CachePolicyDescriptorV1,
     QueueProducerBindingDescriptorV1, SYSTEM_MODULE_PREFIX, SecretDescriptor, ServiceDescriptor,
     WorkerCodeDescriptorV1, ciphertext_sha256, loader_key, parse_loader_key,
-    system_worker_sources_sha256,
 };
 pub use durable_objects::DurableObjectResourceDriver;
 pub use environment::{MAX_VARIABLE_BYTES, MAX_VARIABLES, canonicalize_vars, validate_env_name};
@@ -54,11 +51,10 @@ pub use kv::KvResourceDriver;
 pub use pins::{VersionPin, VersionPins};
 pub use pipeline::{
     CreateVersionOutcome, CreateVersionRequest, CreateVersionResult, ModuleBindingKind,
-    ProductPromotionCoordinator, ProductPromotionRequest, QueueConsumerInput, RuntimeValidator,
-    ValidationCandidate, VersionAiInput, VersionBindingInput, VersionBundle, VersionCacheInput,
-    VersionCachePolicyInput, VersionContent, VersionController, VersionImagesInput,
-    VersionModuleBindingInput, VersionResourceLimitsInput, VersionRuntimeFeatures,
-    VersionServiceInput, VersionVersionMetadataInput,
+    QueueConsumerInput, RuntimeValidator, ValidationCandidate, VersionAiInput, VersionBindingInput,
+    VersionBundle, VersionCacheInput, VersionCachePolicyInput, VersionContent, VersionController,
+    VersionImagesInput, VersionModuleBindingInput, VersionRuntimeFeatures, VersionServiceInput,
+    VersionVersionMetadataInput,
 };
 pub use queue_lifecycle::{
     CreateQueueOutcome, CreateQueueRequest, CreateQueueResult, DeleteQueueResult, QueueController,

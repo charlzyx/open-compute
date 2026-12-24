@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub(super) struct SnapshotCaptureRequest {
     pub(super) start_identity: String,
     pub(super) max_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) directory: Option<open_compute_core::containers::ContainerDirectoryPath>,
 }
 
 /// Independently operated Broker settings; ordinary daemon startup never launches it.
@@ -23,7 +25,11 @@ pub struct BrokerConfig {
     /// Operator-installed Docker socket, exposed only to this process.
     pub engine_socket: PathBuf,
     /// Unix user permitted to connect to the Broker.
+    #[cfg(unix)]
     pub peer_uid: u32,
+    /// Windows user SID permitted to connect to the Broker.
+    #[cfg(windows)]
+    pub peer_sid: String,
     /// Fixed, pre-materialized egress interceptor image configuration digest.
     pub sidecar_image: Option<String>,
     /// Pre-materialized local volume containing the immutable exec helper.
@@ -56,7 +62,10 @@ impl BrokerConfig {
     /// Reject unsafe endpoints and unbounded operator policy before engine I/O.
     pub fn validate(&self) -> Result<(), PlatformError> {
         validate_container_socket(&self.socket)?;
+        #[cfg(unix)]
         validate_container_socket(&self.engine_socket)?;
+        #[cfg(windows)]
+        validate_windows_engine_pipe_and_peer(&self.socket, &self.engine_socket, &self.peer_sid)?;
         if self.socket == self.engine_socket
             || self
                 .sidecar_image
@@ -130,6 +139,9 @@ pub struct ProviderContract {
 }
 
 impl ProviderContract {
+    /// Current required lease schema, including trusted scheduling policy.
+    pub const VERSION: u32 = 4;
+
     /// Digest the canonical contract bytes without private host topology.
     pub fn sha256(&self) -> Result<String, PlatformError> {
         let bytes = serde_json::to_vec(self).map_err(|_| invalid())?;
@@ -137,16 +149,58 @@ impl ProviderContract {
     }
 }
 
+/// Exact bounded tar selected by the daemon's retained directory-backup authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokerDirectoryArchive {
+    /// Digest of the original uncompressed directory tar, not its OCI transport.
+    pub sha256: String,
+    /// Exact uncompressed tar bytes, including headers and padding.
+    pub bytes: u64,
+}
+
+/// Immutable destination and optional backup for one execution-owned directory clone.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrokerDirectoryRestore {
+    /// Canonical absolute destination inside the Container.
+    pub mount_point: open_compute_core::containers::ContainerDirectoryPath,
+    /// Verified directory archive, or none for a new empty directory.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub archive: Option<BrokerDirectoryArchive>,
+}
+
+impl BrokerDirectoryRestore {
+    pub(crate) fn validate_mount_point(
+        path: &open_compute_core::containers::ContainerDirectoryPath,
+    ) -> Result<(), PlatformError> {
+        let path = path.as_str();
+        if path == "/"
+            || path == super::helper::DIRECTORY
+            || path
+                .strip_prefix(super::helper::DIRECTORY)
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 /// Ocd-authorized immutable execution policy, registered before native create/start.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrokerLease {
+    /// Frozen directory clones; native create JSON cannot alter their destinations or inputs.
+    pub directory_snapshots: Vec<BrokerDirectoryRestore>,
     /// Opaque, non-reusable engine key from persisted authority.
     pub lease_key: String,
     /// Stable object owner hashed from the persisted instance, namespace and object identity.
     pub owner_key: String,
     /// Immutable startup options decrypted and validated by the daemon authority.
     pub startup: super::startup::BrokerStartOptions,
+    /// Persisted application policy; native requests cannot select process capabilities.
+    pub scheduling_policy: open_compute_storage::containers::ContainerSchedulingPolicy,
     /// Registered nonce authenticated in engine labels; process identity is observed separately.
     pub start_identity: String,
     /// Immutable OCI manifest identity.
@@ -168,7 +222,8 @@ pub struct BrokerLease {
 impl BrokerLease {
     /// Bind a registration to a qualified contract and its exact resource limits.
     pub fn validate(&self, contract: &ProviderContract) -> Result<(), PlatformError> {
-        if !contract.qualified
+        if contract.version != ProviderContract::VERSION
+            || !contract.qualified
             || !opaque(&contract.exec_helper_sha256)
             || !opaque(&self.lease_key)
             || !opaque(&self.owner_key)
@@ -182,6 +237,24 @@ impl BrokerLease {
             || self.max_instances > contract.max_instances
         {
             return Err(invalid());
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        let mut archive_bytes = 0_u64;
+        for directory in &self.directory_snapshots {
+            let path = directory.mount_point.as_str();
+            BrokerDirectoryRestore::validate_mount_point(&directory.mount_point)?;
+            if !paths.insert(path) {
+                return Err(invalid());
+            }
+            if let Some(archive) = &directory.archive {
+                if !opaque(&archive.sha256) || archive.bytes == 0 {
+                    return Err(invalid());
+                }
+                archive_bytes = archive_bytes
+                    .checked_add(archive.bytes)
+                    .filter(|bytes| *bytes <= contract.max_image_bytes)
+                    .ok_or_else(invalid)?;
+            }
         }
         self.startup.validate()?;
         self.resources.validate(contract.resources)
@@ -219,6 +292,8 @@ pub(super) struct ImageSize {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderLeaseObservation {
+    /// Frozen directory volumes are prepared; this is not a process admission grant.
+    pub directories_prepared: bool,
     /// Hash of the verified Docker ID and process start timestamp, empty before observation.
     pub start_identity: String,
     /// Verified engine configuration image digest.
@@ -253,6 +328,46 @@ pub(super) fn invalid() -> PlatformError {
         ErrorCode::ConfigInvalid,
         "Container provider contract rejected",
     )
+}
+
+#[cfg(windows)]
+pub(super) fn validate_windows_engine_pipe(path: &std::path::Path) -> Result<(), PlatformError> {
+    let raw = path.to_str().ok_or_else(invalid)?;
+    open_compute_host::validate_pipe_name(raw).map_err(|_| invalid())?;
+    if raw
+        .to_ascii_lowercase()
+        .starts_with(r"\\.\pipe\open-compute-broker-")
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn is_valid_windows_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 184
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(windows)]
+fn validate_windows_engine_pipe_and_peer(
+    broker_socket: &std::path::Path,
+    engine_socket: &std::path::Path,
+    peer_sid: &str,
+) -> Result<(), PlatformError> {
+    validate_windows_engine_pipe(engine_socket)?;
+    let broker_raw = broker_socket.to_str().ok_or_else(invalid)?;
+    let engine_raw = engine_socket.to_str().ok_or_else(invalid)?;
+    if broker_raw.eq_ignore_ascii_case(engine_raw) || !is_valid_windows_sid(peer_sid) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) fn process_identity(

@@ -16,7 +16,7 @@ use open_compute_core::{
     ErrorCode, InstanceId, ObjectStorageConfig, PlatformError, PlatformSnapshotManifestV1,
     ResourceState, SnapshotImmutableReferenceV1, StartupId,
 };
-use open_compute_runtime::{assert_no_live_orphan, embedded_runtime_lock};
+use open_compute_runtime::assert_no_live_orphan;
 use open_compute_storage::control_db::ControlDb;
 use open_compute_storage::data_dir::DataDir;
 use open_compute_storage::identity::StableIdentity;
@@ -386,12 +386,7 @@ pub(crate) async fn verified_snapshot(
 }
 
 pub(crate) fn assert_runtime_quiescent(data_dir: &DataDir) -> Result<(), PlatformError> {
-    let (lock, _) = embedded_runtime_lock()?;
-    let (_, target) = lock.current_target()?;
-    assert_no_live_orphan(
-        &data_dir.runtime_dir().join("child.lease"),
-        &target.binary_sha256,
-    )
+    assert_no_live_orphan(&data_dir.runtime_dir().join("child.lease"))
 }
 
 /// Write one command result in deterministic human or JSON form.
@@ -609,19 +604,19 @@ pub(crate) fn connect_snapshot_backend(
 }
 
 fn ensure_snapshot_headroom(loaded: &LoadedConfig, staged_bytes: u64) -> Result<(), PlatformError> {
-    let stat = rustix::fs::statvfs(&loaded.config.data.path).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::StoragePressure,
-            "snapshot free space could not be measured",
-        )
-    })?;
+    let (available, _) =
+        open_compute_host::filesystem_space(&loaded.config.data.path).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::StoragePressure,
+                "snapshot free space could not be measured",
+            )
+        })?;
     let required = loaded
         .config
         .data
         .free_space_hard_bytes
         .saturating_add(loaded.config.hardening.snapshot_staging_margin_bytes)
         .saturating_add(staged_bytes);
-    let available = stat.f_bavail.saturating_mul(stat.f_frsize);
     if available < required {
         return Err(PlatformError::new(
             ErrorCode::StoragePressure,
@@ -638,19 +633,24 @@ fn ensure_restore_headroom(loaded: &LoadedConfig, restore_bytes: u64) -> Result<
         .path
         .parent()
         .ok_or_else(snapshot_invalid)?;
-    let stat = rustix::fs::statvfs(parent).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::StoragePressure,
-            "restore free space could not be measured",
-        )
-    })?;
+    // On Windows, fs4::statvfs calls GetVolumePathNameW, which succeeds even
+    // when the target parent directory does not exist. Require an existing
+    // parent first so missing parents report StoragePressure consistently.
+    let (available, _) = std::fs::metadata(parent)
+        .and_then(|_| open_compute_host::filesystem_space(parent))
+        .map_err(|_| {
+            PlatformError::new(
+                ErrorCode::StoragePressure,
+                "restore free space could not be measured",
+            )
+        })?;
     let required = loaded
         .config
         .data
         .free_space_hard_bytes
         .saturating_add(loaded.config.hardening.snapshot_staging_margin_bytes)
         .saturating_add(restore_bytes);
-    if stat.f_bavail.saturating_mul(stat.f_frsize) < required {
+    if available < required {
         return Err(PlatformError::new(
             ErrorCode::StoragePressure,
             "restore staging would violate the host storage reserve",

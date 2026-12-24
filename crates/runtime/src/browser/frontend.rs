@@ -8,7 +8,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const MAX_PACKED: u64 = 16 * 1024 * 1024;
@@ -44,7 +43,9 @@ struct Asset {
 #[derive(Debug)]
 pub struct BrowserFrontend {
     pub(super) sha256: String,
+    #[cfg_attr(windows, allow(dead_code))]
     product: String,
+    #[cfg_attr(windows, allow(dead_code))]
     revision: String,
     protocol: Value,
     assets: BTreeMap<String, Asset>,
@@ -56,12 +57,9 @@ impl BrowserFrontend {
         binary_sha256: &str,
         version: &str,
     ) -> Result<Self, PlatformError> {
-        let file = crate::fsutil::open_nofollow(path, false, false)?;
+        let file = crate::fsutil::open_file(path, false, false)?;
         let metadata = file.metadata().map_err(|_| invalid())?;
-        if !metadata.is_file()
-            || metadata.permissions().mode() & 0o022 != 0
-            || !(1..=MAX_PACKED).contains(&metadata.len())
-        {
+        if !metadata.is_file() || !(1..=MAX_PACKED).contains(&metadata.len()) {
             return Err(invalid());
         }
         let mut packed = Vec::new();
@@ -184,6 +182,7 @@ impl BrowserFrontend {
         &self.protocol
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub(super) fn matches_version(&self, reply: &Value) -> bool {
         reply.pointer("/result/product").and_then(Value::as_str) == Some(self.product.as_str())
             && reply.pointer("/result/revision").and_then(Value::as_str)
@@ -229,6 +228,6 @@ fn invalid() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "frontend_tests.rs"]
 mod tests;

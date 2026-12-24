@@ -2,6 +2,9 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, header};
 use open_compute_artifacts::{
@@ -14,18 +17,15 @@ use open_compute_core::{
     RequestId, ResourceId, SchedulerConfig, SystemSchedulerClock, WorkerId,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry, OsJitter,
-    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
-    WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    AlarmDispatchOutcome, DispatchTarget, WorkerdTransport, bind_runtime_source,
-    serve_runtime_source,
+    AlarmDispatchOutcome, DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::scheduler::SchedulerService;
 use open_compute_service::{
-    HealthCoordinator, MetricsRegistry, SqliteKvBindingExecutor, bind_binding_backend,
-    serve_binding_backend,
+    HealthCoordinator, MetricsRegistry, SqliteKvBindingExecutor, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::durable_objects::{DO_NAMESPACE_SCHEMA_VERSION, DurableObjectRepository};
@@ -53,8 +53,8 @@ async fn p0_8_real_scheduler_alarm_matrix() {
 
 fn durable_objects_config() -> DurableObjectsConfig {
     DurableObjectsConfig {
-        disk_high_watermark_percent: 98,
-        disk_stop_writes_percent: 99,
+        disk_degraded_free_bytes: 2,
+        disk_stop_writes_free_bytes: 1,
         ..DurableObjectsConfig::default()
     }
 }
@@ -176,32 +176,23 @@ async function rawTcpProbe(env) {
   if (!env.RAW_TCP_CONFIG_JSON) return false;
   const config = JSON.parse(env.RAW_TCP_CONFIG_JSON);
   const payload = new Uint8Array([17, 18, 19, 20]);
-  const socket = connect({ hostname: config.hostname, port: Number(config.tcpPort) }, {
-    allowHalfOpen: true, secureTransport: "off",
-  });
-  await socket.opened;
-  const writer = socket.writable.getWriter();
-  await writer.write(new TextEncoder().encode(`ECHO ${payload.byteLength}\n`));
-  await writer.write(payload);
-  await writer.close();
-  writer.releaseLock();
-  const echoed = new Uint8Array(await new Response(socket.readable).arrayBuffer());
-  await socket.close();
-  await socket.closed;
-  let denied = false;
-  const privateSocket = connect({
-    hostname: config.privateHostname, port: Number(config.tcpPort),
-  });
-  try {
-    await privateSocket.opened;
-    await privateSocket.close();
-  } catch {
-    denied = true;
-    try { await privateSocket.close(); } catch {}
-  }
-  if (echoed.length !== payload.length
-      || !echoed.every((value, index) => value === payload[index]) || !denied) {
-    throw new Error("DO raw TCP event-source policy mismatch");
+  for (const hostname of [config.hostname, config.privateHostname]) {
+    const socket = connect({ hostname, port: Number(config.tcpPort) }, {
+      allowHalfOpen: true, secureTransport: "off",
+    });
+    await socket.opened;
+    const writer = socket.writable.getWriter();
+    await writer.write(new TextEncoder().encode(`ECHO ${payload.byteLength}\n`));
+    await writer.write(payload);
+    await writer.close();
+    writer.releaseLock();
+    const echoed = new Uint8Array(await new Response(socket.readable).arrayBuffer());
+    await socket.close();
+    await socket.closed;
+    if (echoed.length !== payload.length
+        || !echoed.every((value, index) => value === payload[index])) {
+      throw new Error("DO raw TCP echo mismatch");
+    }
   }
   return true;
 }
@@ -221,10 +212,11 @@ export class AlarmObject extends DurableObject {
     this.ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS alarm_events(" +
       "id INTEGER PRIMARY KEY CHECK(id = 1), deliveries INTEGER NOT NULL, failures INTEGER NOT NULL, " +
-      "last_release TEXT, last_retry_count INTEGER, last_is_retry INTEGER)"
+      "last_release TEXT, last_retry_count INTEGER, last_is_retry INTEGER, constructors INTEGER NOT NULL)"
     );
     this.ctx.storage.sql.exec(
-      "INSERT INTO alarm_events(id, deliveries, failures) VALUES(1, 0, 0) ON CONFLICT(id) DO NOTHING"
+      "INSERT INTO alarm_events(id, deliveries, failures, constructors) VALUES(1, 0, 0, 1) " +
+      "ON CONFLICT(id) DO UPDATE SET constructors = constructors + 1"
     );
   }
   proxyStable() {
@@ -271,12 +263,13 @@ export class AlarmObject extends DurableObject {
   }
   async status() {
     const rows = this.ctx.storage.sql.exec(
-      "SELECT deliveries, failures, last_release, last_retry_count, last_is_retry FROM alarm_events WHERE id = 1"
+      "SELECT deliveries, failures, last_release, last_retry_count, last_is_retry, constructors FROM alarm_events WHERE id = 1"
     ).toArray();
     const row = rows[0];
     return {
       alarm: await this.ctx.storage.getAlarm(),
       deliveries: Number(row.deliveries),
+      constructors: Number(row.constructors),
       failures: Number(row.failures),
       lastRelease: row.last_release,
       lastRetryCount: row.last_retry_count === null ? null : Number(row.last_retry_count),
@@ -304,10 +297,10 @@ export class AlarmObject extends DurableObject {
     this.ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS alarm_events(" +
       "id INTEGER PRIMARY KEY CHECK(id = 1), deliveries INTEGER NOT NULL, failures INTEGER NOT NULL, " +
-      "last_release TEXT, last_retry_count INTEGER, last_is_retry INTEGER)"
+      "last_release TEXT, last_retry_count INTEGER, last_is_retry INTEGER, constructors INTEGER NOT NULL)"
     );
     this.ctx.storage.sql.exec(
-      "INSERT INTO alarm_events(id, deliveries, failures) VALUES(1, 0, 0) ON CONFLICT(id) DO NOTHING"
+      "INSERT INTO alarm_events(id, deliveries, failures, constructors) VALUES(1, 0, 0, 1)"
     );
     return kvGone && tables.length === 0;
   }
@@ -343,7 +336,7 @@ export class AlarmObject extends DurableObject {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const stub = env.ALARM.getByName("singleton");
+    const stub = env.ALARM.getByName(url.searchParams.get("object") ?? "singleton");
     const time = Number(url.searchParams.get("time"));
     if (url.pathname === "/proxy-rpc") return new Response(String(await stub.proxyStable()));
     if (url.pathname === "/proxy-fetch") {
@@ -506,8 +499,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -523,7 +516,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 5000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

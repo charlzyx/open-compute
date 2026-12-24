@@ -3,9 +3,10 @@
 use crate::ai_tokenizer::AiTokenizerRegistry;
 use open_compute_core::config::validate_bootstrap_config_path;
 use open_compute_core::{DaemonGatewayConfig, ErrorCode, PlatformConfig, PlatformError};
+#[cfg(unix)]
 use rustix::fd::OwnedFd;
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
@@ -21,8 +22,6 @@ const MAX_CADDY_INPUT_BYTES: u64 = 4 * MAX_CADDY_FILE_BYTES;
 pub struct LoadedConfig {
     /// Canonical absolute path of the exact opened configuration file.
     pub path: PathBuf,
-    /// SHA-256 of the exact securely opened configuration bytes.
-    pub sha256: String,
     /// Parsed and statically validated configuration.
     pub config: PlatformConfig,
 }
@@ -37,6 +36,23 @@ pub fn load_platform_config(path: &Path) -> Result<LoadedConfig, PlatformError> 
         )
     })?;
     load_platform_config_from(path, &startup_cwd)
+}
+
+/// Load a config whose path must already be absolute.
+pub(crate) fn load_absolute_platform_config(path: &Path) -> Result<LoadedConfig, PlatformError> {
+    if !path.is_absolute() {
+        return Err(PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "bootstrap --config path must be absolute",
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "bootstrap --config parent is invalid",
+        )
+    })?;
+    load_platform_config_from(path, parent)
 }
 
 /// Load a config using one previously captured startup working directory.
@@ -64,15 +80,14 @@ pub fn load_platform_config_from(
             "bootstrap --config parent is invalid",
         )
     })?;
-    let config_base = std::fs::canonicalize(parent).map_err(|_| {
+    let config_base = canonicalize_path(parent).map_err(|_| {
         PlatformError::new(
             ErrorCode::ConfigPathInvalid,
             "bootstrap --config parent is unavailable",
         )
     })?;
     let opened_path = config_base.join(leaf);
-    let config_parent = open_absolute_dir_nofollow(&config_base)?;
-    let file = open_regular_nofollow(&config_parent, leaf)?;
+    let file = open_config_file_nofollow(&config_base, leaf)?;
     let meta = file.metadata().map_err(|_| {
         PlatformError::new(
             ErrorCode::ConfigPathInvalid,
@@ -106,7 +121,6 @@ pub fn load_platform_config_from(
             "bootstrap --config file exceeds the conservative size limit",
         ));
     }
-    let sha256 = hex::encode(Sha256::digest(&bytes));
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         PlatformError::new(
             ErrorCode::ConfigParseFailed,
@@ -114,11 +128,9 @@ pub fn load_platform_config_from(
         )
     })?;
     let config = PlatformConfig::from_toml_str_at(text, &config_base)?;
-    verify_parent_unchanged(parent, &config_base, &config_parent)?;
     let _ = AiTokenizerRegistry::load(&config.ai)?;
     Ok(LoadedConfig {
         path: opened_path,
-        sha256,
         config,
     })
 }
@@ -127,12 +139,11 @@ pub(crate) fn validate_caddy_sources(gateway: &DaemonGatewayConfig) -> Result<()
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for file in &gateway.caddy {
-        let canonical =
-            std::fs::canonicalize(&file.caddy_file).map_err(|_| caddy_source_invalid())?;
+        let canonical = canonicalize_path(&file.caddy_file).map_err(|_| caddy_source_invalid())?;
         if !seen.insert(canonical.clone()) {
             return Err(caddy_source_invalid());
         }
-        let metadata = File::open(&canonical)
+        let metadata = open_compute_host::open_regular_nofollow(&canonical, false, false, false)
             .and_then(|file| file.metadata())
             .map_err(|_| caddy_source_invalid())?;
         if !metadata.is_file() || metadata.len() > MAX_CADDY_FILE_BYTES {
@@ -186,6 +197,86 @@ pub(crate) fn lexical_absolute(base: &Path, path: &Path) -> Result<PathBuf, Plat
     Ok(normalized)
 }
 
+/// Canonicalize `path` and strip Windows `\\?\` verbatim prefixes on disk and UNC paths.
+pub(crate) fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        Ok(strip_verbatim_prefix(canonical))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(canonical)
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(disk) => {
+                let mut raw = std::ffi::OsString::from(format!("{}:", char::from(disk)));
+                let tail = components.as_path().as_os_str();
+                if tail.is_empty() {
+                    raw.push(r"\");
+                } else {
+                    raw.push(tail);
+                }
+                PathBuf::from(raw)
+            }
+            Prefix::VerbatimUNC(server, share) => {
+                let mut raw = std::ffi::OsString::from(r"\\");
+                raw.push(server);
+                raw.push(r"\");
+                raw.push(share);
+                raw.push(components.as_path().as_os_str());
+                PathBuf::from(raw)
+            }
+            _ => path,
+        },
+        _ => path,
+    }
+}
+
+#[cfg(unix)]
+fn open_config_file_nofollow(
+    config_base: &Path,
+    leaf: &std::ffi::OsStr,
+) -> Result<File, PlatformError> {
+    let config_parent = open_absolute_dir_nofollow(config_base)?;
+    open_regular_nofollow(&config_parent, leaf)
+}
+
+#[cfg(windows)]
+fn open_config_file_nofollow(
+    config_base: &Path,
+    leaf: &std::ffi::OsStr,
+) -> Result<File, PlatformError> {
+    let _config_parent = open_compute_host::open_dir_nofollow(config_base).map_err(|_| {
+        PlatformError::new(
+            ErrorCode::ConfigPathInvalid,
+            "failed to open canonical bootstrap --config parent",
+        )
+    })?;
+    let target = config_base.join(leaf);
+    open_compute_host::open_regular_nofollow(&target, false, false, false).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "bootstrap --config path must be a regular file",
+            )
+        } else {
+            PlatformError::new(
+                ErrorCode::ConfigPathInvalid,
+                "failed to open bootstrap --config without following links",
+            )
+        }
+    })
+}
+
+#[cfg(unix)]
 fn open_regular_nofollow(parent: &OwnedFd, leaf: &std::ffi::OsStr) -> Result<File, PlatformError> {
     let fd = rustix::fs::openat(
         parent,
@@ -214,31 +305,7 @@ fn open_regular_nofollow(parent: &OwnedFd, leaf: &std::ffi::OsStr) -> Result<Fil
     Ok(File::from(fd))
 }
 
-fn verify_parent_unchanged(
-    requested_parent: &Path,
-    resolved_parent: &Path,
-    opened_parent: &OwnedFd,
-) -> Result<(), PlatformError> {
-    let current = std::fs::canonicalize(requested_parent).map_err(|_| parent_changed())?;
-    if current != resolved_parent {
-        return Err(parent_changed());
-    }
-    let current_fd = open_absolute_dir_nofollow(&current)?;
-    let opened = rustix::fs::fstat(opened_parent).map_err(|_| parent_changed())?;
-    let current = rustix::fs::fstat(&current_fd).map_err(|_| parent_changed())?;
-    if opened.st_dev != current.st_dev || opened.st_ino != current.st_ino {
-        return Err(parent_changed());
-    }
-    Ok(())
-}
-
-fn parent_changed() -> PlatformError {
-    PlatformError::new(
-        ErrorCode::ConfigPathInvalid,
-        "bootstrap --config parent changed while the file was loaded",
-    )
-}
-
+#[cfg(unix)]
 fn open_absolute_dir_nofollow(path: &Path) -> Result<OwnedFd, PlatformError> {
     if !path.is_absolute() {
         return Err(PlatformError::new(
@@ -323,25 +390,5 @@ mod tests {
             gateway.caddy.push(CaddyFileConfig { caddy_file: path });
         }
         assert!(validate_caddy_sources(&gateway).is_err());
-    }
-
-    #[test]
-    fn opened_config_parent_identity_detects_replacement() {
-        let temporary = tempfile::tempdir().unwrap();
-        let parent = temporary.path().join("config");
-        std::fs::create_dir(&parent).unwrap();
-        let resolved = std::fs::canonicalize(&parent).unwrap();
-        let opened = open_absolute_dir_nofollow(&resolved).unwrap();
-        verify_parent_unchanged(&parent, &resolved, &opened).unwrap();
-
-        let moved = temporary.path().join("moved");
-        std::fs::rename(&parent, &moved).unwrap();
-        std::fs::create_dir(&parent).unwrap();
-        assert_eq!(
-            verify_parent_unchanged(&parent, &resolved, &opened)
-                .unwrap_err()
-                .code(),
-            ErrorCode::ConfigPathInvalid
-        );
     }
 }

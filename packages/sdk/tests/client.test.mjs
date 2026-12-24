@@ -3,10 +3,11 @@ import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { APIError } from "cloudflare";
 import { createOpenComputeClient } from "../src/index.ts";
 
-const repoRoot = new URL("../../..", import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 
 async function mockClient(overrides = {}) {
   const requests = [];
@@ -63,9 +64,35 @@ test("surface report, combined OpenAPI, and extension authority agree", async ()
   assert.equal(surface.schemaVersion, 1);
   assert.equal(surface.package, "@open-compute/sdk");
   assert.equal(surface.packageVersion, packageJson.version);
-  assert.equal(surface.operations.length, 148);
+  assert.equal(surface.operations.length, 159);
   assert.equal(surface.observedStandardOperations.length, 18);
-  assert.equal(surface.excludedOperations.length, 1);
+  const selection = JSON.parse(
+    await readFile(
+      new URL(
+        "../../../openapi/cloudflare-subset-manifest.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(surface.excludedOperations, selection.sdkExcludedOperations);
+  const containerRoutes = selection.clientObservedOperations.filter((entry) =>
+    entry.operation.includes("/containers/"),
+  );
+  // Only cf-observed Container routes without an official SDK method stay excluded.
+  assert.equal(containerRoutes.length, 3);
+  assert.ok(
+    containerRoutes.every((entry) =>
+      surface.excludedOperations.some(
+        (excluded) => excluded.operation === entry.operation,
+      ),
+    ),
+  );
+  assert.equal(
+    surface.operations.filter((entry) => entry.path.includes("/containers/"))
+      .length,
+    10,
+  );
   const byNode = (list) =>
     [...list].sort((left, right) => left.node.localeCompare(right.node));
   assert.deepEqual(
@@ -448,12 +475,37 @@ test("R2 multipart vendor upload sends the binary part unchanged", async () => {
   );
 });
 
+test("AI Search instance move sends the official namespace PATCH", async () => {
+  const result = { id: "instance" };
+  const { client, requests } = await mockClient({
+    responses: [
+      Response.json({ success: true, result, errors: [], messages: [] }),
+    ],
+  });
+
+  const moved = await client.aiSearch.namespaces.instances.move("instance", {
+    account_id: "account",
+    namespace: "source",
+    new_namespace: "destination",
+  });
+
+  assert.deepEqual(moved, result);
+  assert.equal(requests.length, 1);
+  const { request } = requests[0];
+  assert.equal(request.method, "PATCH");
+  assert.equal(
+    request.url,
+    "https://compute.example/client/v4/accounts/account/ai-search/namespaces/source/instances/instance",
+  );
+  assert.deepEqual(await request.json(), { new_namespace: "destination" });
+});
+
 test("AI Search upload keeps browser File folder paths in multipart filenames", async () => {
   const { client, requests } = await mockClient();
   for (const folder of ["docs", "other"]) {
     await client.aiSearch.namespaces.instances.items.upload("instance", {
       account_id: "account",
-      name: "default",
+      namespace: "default",
       file: {
         file: new File([folder], `${folder}/same.txt`, {
           type: "text/plain",
@@ -478,6 +530,33 @@ test("AI Search upload keeps browser File folder paths in multipart filenames", 
     assert.ok(body.includes(`{\"folder\":\"${folder}\"}`));
     assert.ok(body.includes(`name="wait_for_completion"`));
   }
+});
+
+test("AI Search upload delegates a plain filename to the official SDK", async () => {
+  const { client, requests } = await mockClient();
+  await client.aiSearch.namespaces.instances.items.upload("instance", {
+    account_id: "account",
+    namespace: "default",
+    file: {
+      file: new File(["plain text"], "plain.txt", { type: "text/plain" }),
+    },
+  });
+
+  const [probe, upload] = requests;
+  assert.equal(requests.length, 2);
+  assert.equal(probe.request.method, "GET");
+  assert.equal(probe.request.url, "data:,");
+  const { request } = upload;
+  assert.equal(request.method, "POST");
+  assert.equal(
+    request.url,
+    "https://compute.example/client/v4/accounts/account/ai-search/namespaces/default/instances/instance/items",
+  );
+  const form = await request.formData();
+  const file = form.get("file");
+  assert.ok(file instanceof File);
+  assert.equal(file.name, "plain.txt");
+  assert.equal(await file.text(), "plain text");
 });
 
 test("D1 rename uses the vendor PATCH contract", async () => {
@@ -768,9 +847,11 @@ test(
   "unsupported surface stays unreachable in compiled consumers",
   { timeout: 300_000 },
   () => {
-    const tsc =
-      process.env.OPEN_COMPUTE_SDK_TSC ??
-      join(repoRoot, "node_modules", ".bin", "tsc");
+    const customTsc = process.env.OPEN_COMPUTE_SDK_TSC;
+    const tscCommand = customTsc ?? process.execPath;
+    const tscPrefix = customTsc
+      ? []
+      : [join(repoRoot, "node_modules", "typescript", "bin", "tsc")];
     const fixtures = [
       { file: "unsupported-top-level.ts", symbol: "aiGateway" },
       { file: "unsupported-sibling.ts", symbol: "search" },
@@ -779,8 +860,9 @@ test(
     ];
     for (const { file, symbol } of fixtures) {
       const result = spawnSync(
-        tsc,
+        tscCommand,
         [
+          ...tscPrefix,
           "--ignoreConfig",
           "--noEmit",
           "--strict",
@@ -793,7 +875,7 @@ test(
           "--allowImportingTsExtensions",
           "--types",
           "node",
-          `${repoRoot}packages/sdk/tests/negative/${file}`,
+          join(repoRoot, "packages/sdk/tests/negative", file),
         ],
         { cwd: repoRoot, encoding: "utf8" },
       );
@@ -816,12 +898,15 @@ test(
   "signature overrides compile without consumer casts",
   { timeout: 300_000 },
   () => {
-    const tsc =
-      process.env.OPEN_COMPUTE_SDK_TSC ??
-      join(repoRoot, "node_modules", ".bin", "tsc");
+    const customTsc = process.env.OPEN_COMPUTE_SDK_TSC;
+    const tscCommand = customTsc ?? process.execPath;
+    const tscPrefix = customTsc
+      ? []
+      : [join(repoRoot, "node_modules", "typescript", "bin", "tsc")];
     const result = spawnSync(
-      tsc,
+      tscCommand,
       [
+        ...tscPrefix,
         "--ignoreConfig",
         "--noEmit",
         "--strict",
@@ -834,7 +919,7 @@ test(
         "--allowImportingTsExtensions",
         "--types",
         "node",
-        `${repoRoot}packages/sdk/tests/positive/signature-overrides.ts`,
+        join(repoRoot, "packages/sdk/tests/positive/signature-overrides.ts"),
       ],
       { cwd: repoRoot, encoding: "utf8" },
     );

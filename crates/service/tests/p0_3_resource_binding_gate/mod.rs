@@ -4,11 +4,11 @@
 
 #![cfg(feature = "test-support")]
 
+#[path = "../common/mod.rs"]
+mod common;
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use open_compute_artifacts::{
     ArtifactStore, MapEnv, MockS3, ObjectBackend, resolve_s3_credentials_with,
 };
@@ -19,16 +19,14 @@ use open_compute_core::{
     PlatformError, Redactor, RequestId, ResourceAvailability, ResourceId, ResourceState,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry, OsJitter,
-    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
-    WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, LoaderOutcome, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, LoaderOutcome, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::{
-    KvBindingExecutor, KvCommand, KvCommandResult, KvStreamPart, bind_binding_backend,
-    serve_binding_backend,
+    KvBindingExecutor, KvCommand, KvCommandResult, KvStreamPart, serve_binding_backend,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::bindings::{AuthorizedBinding, BindingRepository};
@@ -40,7 +38,6 @@ use open_compute_workers::{
     ResourceController, ResourceDriver, ResourceHealth, ResourcePins, RuntimeSource,
     RuntimeValidator, VersionBindingInput, VersionController,
 };
-use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -381,14 +378,44 @@ async fn dispatch(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "scenario helpers keep distinct fixture identities explicit"
-)]
+enum BackendEndpoint {
+    #[cfg(unix)]
+    Unix(PathBuf),
+    #[cfg(windows)]
+    Mtls {
+        addr: std::net::SocketAddr,
+        client_config: Arc<rustls::ClientConfig>,
+    },
+}
+
+#[cfg(windows)]
+fn callback_client_config(
+    mtls: &open_compute_runtime::mtls::GenerationMtls,
+) -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(mtls.callback_server_ca_pem().as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let keypair = mtls.callback_client_keypair();
+    let chain: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(keypair.certificate_chain_pem().as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(keypair.private_key_pem().as_bytes()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, key)
+            .unwrap(),
+    )
+}
+
 async fn backend_call(
-    address: std::net::SocketAddr,
-    token: &str,
-    generation: &str,
+    address: &BackendEndpoint,
     binding_id: open_compute_core::BindingId,
     version_id: open_compute_core::VersionId,
     descriptor_sha256: &str,
@@ -399,11 +426,9 @@ async fn backend_call(
     let mut request = Request::builder()
         .method("POST")
         .uri(format!(
-            "http://{address}/internal/bindings/v1/kv/{binding_id}/{operation}"
+            "http://runtime/internal/bindings/v1/kv/{binding_id}/{operation}"
         ))
         .header("content-type", "application/vnd.open-compute.kv.v1+frame")
-        .header("x-open-compute-binding-token", token)
-        .header("x-open-compute-startup-generation", generation)
         .header("x-open-compute-version-id", version_id.to_string())
         .header("x-open-compute-descriptor-sha256", descriptor_sha256)
         .header(
@@ -413,25 +438,39 @@ async fn backend_call(
     if let Some(length) = content_length {
         request = request.header(header::CONTENT_LENGTH, length);
     }
-    let client: Client<HttpConnector, Body> =
-        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
-    client
-        .request(request.body(Body::from(body.to_vec())).unwrap())
+    #[cfg(unix)]
+    let (mut sender, connection) = {
+        let BackendEndpoint::Unix(path) = address;
+        let stream = tokio::net::UnixStream::connect(path).await.unwrap();
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap()
+    };
+    #[cfg(windows)]
+    let (mut sender, connection) = {
+        let BackendEndpoint::Mtls {
+            addr,
+            client_config,
+        } = address;
+        let tcp = tokio::net::TcpStream::connect(*addr).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_config.clone());
+        let server_name = rustls::pki_types::ServerName::try_from(
+            open_compute_runtime::mtls::BINDING_BACKEND_DNS_SAN,
+        )
+        .unwrap()
+        .to_owned();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+            .await
+            .unwrap()
+    };
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    sender
+        .send_request(request.body(Body::from(body.to_vec())).unwrap())
         .await
         .unwrap()
-}
-
-fn tamper_descriptor(path: PathBuf, binding_id: open_compute_core::BindingId, digest: [u8; 32]) {
-    let connection = rusqlite::Connection::open(path).unwrap();
-    connection
-        .execute_batch("DROP TRIGGER IF EXISTS version_bindings_update_guard")
-        .unwrap();
-    connection
-        .execute(
-            "UPDATE version_bindings SET descriptor_sha256 = ?1 WHERE id = ?2",
-            params![digest.as_slice(), binding_id.to_string()],
-        )
-        .unwrap();
 }
 
 fn delete_version(
@@ -510,8 +549,8 @@ fn artifact_store(mock: &MockS3) -> ArtifactStore {
     let config = PlatformConfig::from_toml_str(&format!(
         r#"
 [data]
-path = "/var/lib/open-compute"
-master_key_file = "/var/lib/open-compute/keys/master.key"
+path = "{data_path}"
+master_key_file = "{data_path}/keys/master.key"
 
 [storage]
 backend = "s3"
@@ -527,7 +566,8 @@ retry_backoff_ms = 10
 connect_timeout_ms = 500
 request_timeout_ms = 3000
 "#,
-        mock.endpoint
+        mock.endpoint,
+        data_path = common::DUMMY_DATA_PATH
     ))
     .unwrap()
     .object_storage

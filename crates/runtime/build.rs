@@ -46,7 +46,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         target,
         &payload_hash,
         &assets_hash,
-        &caddy_hash,
     )
 }
 
@@ -76,6 +75,7 @@ fn build_target() -> Result<&'static str, Box<dyn Error>> {
         "x86_64-apple-darwin" => "darwin-x64",
         "aarch64-unknown-linux-gnu" => "linux-arm64",
         "x86_64-unknown-linux-gnu" => "linux-x64",
+        "x86_64-pc-windows-msvc" => "windows-x64",
         _ => return Err("unsupported embedded workerd build target".into()),
     };
     Ok(target)
@@ -252,10 +252,6 @@ fn assets_digest(assets: &BTreeMap<String, Vec<u8>>) -> String {
     hex::encode(assets_digest.finalize())
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "build output fields mirror the embedded payload contract"
-)]
 fn write_payload(
     archive: Vec<u8>,
     pyodide_archive: Vec<u8>,
@@ -264,7 +260,6 @@ fn write_payload(
     target: &str,
     payload_hash: &str,
     assets_hash: &str,
-    caddy_hash: &str,
 ) -> Result<(), Box<dyn Error>> {
     let out = PathBuf::from(env::var("OUT_DIR")?);
     // Copy exactly the bytes verified above; include_bytes must not reread mutable build inputs.
@@ -275,7 +270,6 @@ fn write_payload(
         "pub(super) static ARCHIVE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/workerd.gz\"));\n\
          pub(super) static PYODIDE_ARCHIVE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/pyodide.gz\"));\n\
          pub(super) static CADDY: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/caddy\"));\n\
-         pub(super) const CADDY_SHA256: &str = {caddy_hash:?};\n\
          pub(super) const TARGET: &str = {target:?};\n\
          pub(super) const PAYLOAD_SHA256: &str = {payload_hash:?};\n\
          pub(super) const ASSETS_SHA256: &str = {assets_hash:?};\n\

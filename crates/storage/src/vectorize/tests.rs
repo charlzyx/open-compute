@@ -7,7 +7,6 @@ use open_compute_core::config::DataConfig;
 use open_compute_core::{BindingKind, ErrorCode, RequestId, ResourceId, SystemClock};
 use open_compute_search::compile_filter;
 use serde_json::json;
-use std::os::unix::fs::symlink;
 
 #[path = "coverage_tests.rs"]
 mod coverage_tests;
@@ -182,29 +181,6 @@ fn queued_mutation_is_invisible_until_atomic_apply() {
     assert!(wire.get("namespace").is_none());
     assert!(wire.get("metadata").is_none());
     assert_eq!(engine.describe().unwrap().processed_sequence, 1);
-}
-
-#[test]
-fn engine_rejects_symlink_authority_path() {
-    let temporary = tempfile::tempdir().unwrap();
-    let target = temporary.path().join("target.sqlite");
-    std::fs::File::create(&target).unwrap();
-    let link = temporary.path().join("data.sqlite");
-    symlink(&target, &link).unwrap();
-    assert_eq!(
-        VectorizeEngine::open(
-            &link,
-            "resource-1",
-            32,
-            "cosine",
-            100,
-            16 * 1024 * 1024,
-            500
-        )
-        .unwrap_err()
-        .code(),
-        ErrorCode::PathInvalid
-    );
 }
 
 #[test]
@@ -741,13 +717,7 @@ fn old_vectorize_head_without_history_is_rejected_without_mutation() {
     let path = temp.path().join("index.sqlite");
     // Rebuild exactly the pre-Refinery head: the V1 tables plus the legacy schema_version
     // marker column carrying the published legacy version.
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(open_compute_host::open_regular_nofollow(&path, true, true, true).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(include_str!(

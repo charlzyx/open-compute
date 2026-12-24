@@ -20,7 +20,7 @@ revision = lock["revision"]
 if not re.fullmatch(r"[0-9a-f]{40}", revision):
     raise SystemExit("Invalid Container sidecar source revision")
 for name, expected in lock["files"].items():
-    if name not in {"main.go", "dns.go", "sni.go", "tls.go", "dummyserver.go", "go.mod", "go.sum", "Dockerfile"}:
+    if name not in {"main.go", "dns.go", "sni.go", "tls.go", "dummyserver.go", "udp_ingress.go", "udp_ingress_test.go", "go.mod", "go.sum", "Dockerfile"}:
         raise SystemExit("Invalid Container sidecar source input")
     target = output / name
     subprocess.run(["curl", "-fsSL", "--max-time", "30", "--max-filesize", "2097152",
@@ -49,11 +49,13 @@ case "$(uname -m)" in
   *) echo 'Unsupported Container sidecar build architecture' >&2; exit 1 ;;
 esac
 if [[ "$(uname -s)" == Linux ]]; then
-  go test -count=1 -run '^TestIngress' .
+  go test -count=1 directory_quota_linux.go directory_quota_linux_test.go
+  go test -count=1 -run '^(TestIngress|TestReadUDPFrame|TestRelay)' .
   exec_coverage_dir="$(mktemp -d "$sidecar_source_dir/exec-profiles.XXXXXX")"
-  go test -c -cover -covermode=atomic -o exec-tests exec_supervisor*.go exec_http*.go
+  CGO_ENABLED=0 go test -c -cover -covermode=atomic -o exec-tests exec_supervisor*.go exec_http*.go
   GOCOVERDIR="$exec_coverage_dir" "$sidecar_source_dir/exec-tests" -test.count=1 -test.gocoverdir="$exec_coverage_dir"
-  go tool covdata textfmt -i="$exec_coverage_dir" -o=exec-coverage.out
+  root_exec_coverage_dir="$(python3 "$repository_root/test/containers-fixture/exec-helper-capabilities.py" "$sidecar_source_dir/exec-tests" "$exec_coverage_dir")"
+  go tool covdata textfmt -i="$exec_coverage_dir,$root_exec_coverage_dir" -o=exec-coverage.out
   go tool cover -func=exec-coverage.out > exec-coverage.txt
   python3 - <<'PY_EXEC_COVERAGE'
 import pathlib

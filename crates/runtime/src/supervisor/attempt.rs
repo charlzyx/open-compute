@@ -4,13 +4,18 @@ use super::*;
 
 pub(super) struct ChildStartOptions {
     pub(super) runtime: VerifiedRuntime,
-    pub(super) token: SecretString,
     pub(super) startup: Duration,
     pub(super) owners: OwnerRegistry,
     pub(super) external_services: Arc<[ExternalServiceAddress]>,
     pub(super) directory_services: Arc<[DirectoryServicePath]>,
     pub(super) lease_path: Option<PathBuf>,
-    pub(super) host_extension_fd: Option<std::os::fd::OwnedFd>,
+    pub(super) host_extension_fd: Option<host_extensions::BrokerChildHandle>,
+    #[cfg(windows)]
+    pub(super) host_extension_publish: Option<(HostExtensionBrokerRegistry, StartupId)>,
+    #[cfg(windows)]
+    pub(super) mtls: Arc<crate::mtls::GenerationMtls>,
+    #[cfg(windows)]
+    pub(super) do_router_client_mtls: Option<(String, crate::mtls::PemKeypair)>,
 }
 
 pub(super) async fn run_attempt(
@@ -22,7 +27,7 @@ pub(super) async fn run_attempt(
     let compiled = tokio::select! {
         biased;
         _ = &mut cancel => return AttemptOutcome::Cancelled,
-        compiled = compiler.compile(options.token.clone(), startup_id) => compiled,
+        compiled = compiler.compile(startup_id) => compiled,
     };
     let compiled = match compiled {
         Ok(c) => c,
@@ -45,17 +50,24 @@ pub(super) async fn spawn_ready(
 ) -> AttemptOutcome {
     let ChildStartOptions {
         runtime,
-        token,
         startup,
         owners,
         external_services,
         directory_services,
         lease_path,
         host_extension_fd,
+        #[cfg(windows)]
+        host_extension_publish,
+        #[cfg(windows)]
+        mtls,
+        #[cfg(windows)]
+        do_router_client_mtls,
     } = options;
     let runtime_spawn = runtime.clone();
     let owners_spawn = owners.clone();
     let spawn_lease_path = lease_path.clone();
+    #[cfg(windows)]
+    let publish_for_clear = host_extension_publish.clone();
     let spawn_task = tokio::task::spawn_blocking(move || {
         spawn_child(&SpawnRequest {
             runtime: &runtime_spawn,
@@ -65,6 +77,12 @@ pub(super) async fn spawn_ready(
             directory_services: &directory_services,
             lease_path: spawn_lease_path.as_deref(),
             host_extension_fd: host_extension_fd.as_ref(),
+            #[cfg(windows)]
+            host_extension_publish: host_extension_publish.as_ref(),
+            #[cfg(windows)]
+            mtls,
+            #[cfg(windows)]
+            do_router_client_mtls,
         })
     });
     tokio::pin!(spawn_task);
@@ -80,8 +98,18 @@ pub(super) async fn spawn_ready(
     };
     let mut live = match spawned {
         Ok(Ok(live)) => live,
-        Ok(Err(fail)) => return AttemptOutcome::Failed(fail),
+        Ok(Err(fail)) => {
+            #[cfg(windows)]
+            if let Some((registry, generation)) = publish_for_clear {
+                registry.clear_process(generation);
+            }
+            return AttemptOutcome::Failed(fail);
+        }
         Err(_) => {
+            #[cfg(windows)]
+            if let Some((registry, generation)) = publish_for_clear {
+                registry.clear_process(generation);
+            }
             return AttemptOutcome::Failed(SpawnFailure {
                 error: PlatformError::new(
                     ErrorCode::RuntimeInvalid,
@@ -109,10 +137,9 @@ pub(super) async fn spawn_ready(
             clear_attempt_lease_if_reaped(lease_path.as_deref(), pid);
             AttemptOutcome::Cancelled
         }
-        ready = wait_ready(&mut live, &token, startup) => {
+        ready = wait_ready(&mut live, startup) => {
             match ready {
-                Ok(port) => {
-                    live.port = port;
+                Ok(()) => {
                     AttemptOutcome::Ready(Box::new(live))
                 }
                 Err(error) => {

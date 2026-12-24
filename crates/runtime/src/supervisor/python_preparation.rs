@@ -3,8 +3,7 @@
 use super::attempt::{ChildStartOptions, spawn_ready};
 use super::*;
 use crate::compile::ConfigRole;
-use crate::fsutil::{open_dir_nofollow, require_absolute};
-use std::os::fd::OwnedFd;
+use crate::fsutil::{open_dir, require_absolute};
 
 /// Exact host-owned inputs for an isolated preparation process.
 ///
@@ -15,16 +14,21 @@ pub struct PythonPreparationOptions {
     pub runtime: VerifiedRuntime,
     /// Verified binary config compiled from the Python preparation profile.
     pub compiled: CompiledConfig,
-    /// Borrowed instance-generation credential used by the private ingress and Source.
-    pub token: SecretString,
-    /// Bound on control-fd listen evidence and the authenticated HTTP readiness probe.
+    /// Bound on control-fd listen evidence and the Unix HTTP readiness probe.
     pub startup_timeout: Duration,
     /// Absolute private crash-recovery lease, exclusively owned by the caller.
     pub lease_path: PathBuf,
     /// Exactly the instance Source, binding/observability backends and DO router.
     pub external_services: Vec<ExternalServiceAddress>,
-    /// Optional independent broker socket for the instance's existing extension authority.
-    pub host_extension_fd: Option<OwnedFd>,
+    /// Optional independent broker socket (Unix) or overlapped pipe handle (Windows).
+    pub host_extension_fd: Option<host_extensions::BrokerChildHandle>,
+    /// Optional ephemeral mTLS bundle for this preparation process on Windows.
+    #[cfg(windows)]
+    pub mtls: Option<Arc<crate::mtls::GenerationMtls>>,
+    /// Running main generation's `ingress_server_ca` PEM and a short-lived client keypair
+    /// signed by main's `ingress_client_ca` for `do-router` CONNECT calls.
+    #[cfg(windows)]
+    pub do_router_client_mtls: Option<(String, crate::mtls::PemKeypair)>,
 }
 
 impl Debug for PythonPreparationOptions {
@@ -51,28 +55,37 @@ impl Debug for PythonPreparationProcess {
 }
 
 impl PythonPreparationProcess {
-    /// Recover only a verified prior orphan, spawn once, and require both readiness proofs.
+    /// Recover a prior orphaned process group, spawn once, and require both readiness proofs.
     /// No restart budget, authority registration, or generation rotation is performed.
     pub async fn start(options: PythonPreparationOptions) -> Result<Self, PlatformError> {
         validate_options(&options)?;
         let lease = options.lease_path.clone();
-        let digest = options.runtime.binary_sha256().to_owned();
-        tokio::task::spawn_blocking(move || recover_orphans(&lease, &digest))
+        tokio::task::spawn_blocking(move || recover_orphans(&lease))
             .await
             .map_err(|_| invalid())??;
         let lease_path = options.lease_path;
         let compiled = options.compiled;
         let (cancel, cancelled) = oneshot::channel();
+        #[cfg(windows)]
+        let mtls = match options.mtls {
+            Some(existing) => existing,
+            None => Arc::new(crate::mtls::GenerationMtls::generate()?),
+        };
         let task = tokio::spawn(spawn_ready(
             ChildStartOptions {
                 runtime: options.runtime,
-                token: options.token,
                 startup: options.startup_timeout,
                 owners: OwnerRegistry::default(),
                 external_services: options.external_services.into(),
                 directory_services: Arc::from([]),
                 lease_path: Some(lease_path.clone()),
                 host_extension_fd: options.host_extension_fd,
+                #[cfg(windows)]
+                host_extension_publish: None,
+                #[cfg(windows)]
+                mtls,
+                #[cfg(windows)]
+                do_router_client_mtls: options.do_router_client_mtls,
             },
             compiled,
             cancelled,
@@ -91,10 +104,16 @@ impl PythonPreparationProcess {
         }
     }
 
-    /// Private loopback port for the host's bounded preparation request.
+    /// Private Unix socket for the host's bounded preparation request.
     #[must_use]
-    pub fn listen_port(&self) -> u16 {
-        self.live.port
+    pub fn ingress_socket(&self) -> &Path {
+        &self.live.socket_path
+    }
+
+    /// Typed ingress endpoint (Unix socket or loopback mTLS HTTPS).
+    #[must_use]
+    pub fn ingress_endpoint(&self) -> Option<&IngressEndpoint> {
+        self.live.ingress_endpoint.as_ref()
     }
 
     /// Gracefully stop, force-stop when needed, prove reaping, and clear the private lease.
@@ -139,10 +158,9 @@ fn validate_options(options: &PythonPreparationOptions) -> Result<(), PlatformEr
     {
         return Err(invalid());
     }
-    crate::digest::validate_token(&options.token)?;
     require_absolute(&options.lease_path)?;
     let parent = options.lease_path.parent().ok_or_else(invalid)?;
-    let _ = open_dir_nofollow(parent)?;
+    let _ = open_dir(parent)?;
     Ok(())
 }
 

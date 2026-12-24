@@ -25,20 +25,20 @@ use open_compute_document_parser::{
     decode_output_frame, encode_input_frame, materialize_tessdata,
 };
 use open_compute_runtime::{
-    DirectoryServicePath, ExternalServiceAddress, GenerationAuthRegistry, OsJitter,
-    PlatformReleaseMeta, StaticConfigCompiler, SupervisorState, WorkerdSupervisor,
-    WorkerdSupervisorOptions, verify_runtime_binary,
+    DirectoryServicePath, OsJitter, PlatformReleaseMeta, StaticConfigCompiler, SupervisorState,
+    WorkerdSupervisor, WorkerdSupervisorOptions, verify_runtime_binary,
 };
 use open_compute_service::ai_search_config::AiSearchCreateInput;
 use open_compute_service::asset_backend::AssetBindingService;
 use open_compute_service::document_parser_backend::DocumentParserBindingService;
+mod common;
+
 use open_compute_service::runtime_bridge::{
-    DispatchTarget, WorkerdTransport, bind_runtime_source, serve_runtime_source,
+    DispatchTarget, WorkerdTransport, serve_runtime_source,
 };
 use open_compute_service::service_invocations::ServiceInvocationRegistry;
 use open_compute_service::{
-    R2BindingService, SqliteKvBindingExecutor, bind_binding_backend,
-    serve_binding_backend_with_ai_search,
+    R2BindingService, SqliteKvBindingExecutor, serve_binding_backend_with_ai_search,
 };
 use open_compute_storage::PlatformStorage;
 use open_compute_storage::ai_search::{
@@ -440,15 +440,21 @@ export default class Main extends WorkerEntrypoint {
     }
 
     if (phase === "r2-status") {
-    stage = "r2-search-status";
+    stage = "r2-search-list";
     const selected = this.env.SEARCH.get("r2-docs");
     const items = await selected.items.list({ page: 1, per_page: 10, key: "docs/r2-guide.md" });
     const item = items.result.find(entry => entry.key === "docs/r2-guide.md");
     if (!item) return Response.json({ r2Item: null });
     const selectedItem = selected.items.get(item.id);
+    stage = "r2-search-info";
+    const r2Item = await selectedItem.info();
+    stage = "r2-search-download-open";
+    const download = await selectedItem.download();
+    stage = "r2-search-download-read";
+    const r2Download = await new Response(download.body).text();
     return Response.json({
-      r2Item: await selectedItem.info(),
-      r2Download: await new Response((await selectedItem.download()).body).text(),
+      r2Item,
+      r2Download,
     });
     }
 
@@ -609,7 +615,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         .expect("OPEN_COMPUTE_TEST_WORKERD must name the verified stock runtime");
     let root = repo_root();
     let lock = root.join("packages/runtime/workerd.lock.json");
-    let temporary = tempfile::tempdir().unwrap();
+    let temporary = common::short_tempdir();
     let storage = Arc::new(
         PlatformStorage::bootstrap(
             &storage_config(&temporary.path().join("data")),
@@ -648,12 +654,13 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
     let runtime = verify_runtime_binary(&lock, &workerd, Duration::from_secs(10), &Redactor::new())
         .await
         .unwrap();
-    let source_auth = GenerationAuthRegistry::new();
-    let binding_auth = GenerationAuthRegistry::new();
-    let source_listener = bind_runtime_source().await.unwrap();
-    let binding_listener = bind_binding_backend().await.unwrap();
-    let source_addr = source_listener.local_addr().unwrap();
-    let binding_addr = binding_listener.local_addr().unwrap();
+
+    let listeners = common::TestInternalListeners::bind(storage.data_dir().runtime_dir()).await;
+    let source_listener = listeners.source_listener;
+    let binding_listener = listeners.binding_listener;
+    let external_services = listeners.external_services;
+    #[cfg(windows)]
+    let mtls = listeners.mtls;
     let version_pins = VersionPins::new();
     let resource_pins = ResourcePins::new();
     let r2_config = R2Config {
@@ -685,9 +692,9 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         )
         .unwrap()
         .with_cache(artifact_cache.clone());
-        let auth = source_auth.clone();
+
         async move {
-            serve_runtime_source(source_listener, source, auth, None, async move {
+            serve_runtime_source(source_listener, source, None, async move {
                 let _ = source_shutdown.changed().await;
             })
             .await
@@ -739,7 +746,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
     }
     let binding_task = tokio::spawn({
         let storage = storage.clone();
-        let auth = binding_auth.clone();
+
         let pins = version_pins.clone();
         let resources = resource_pins.clone();
         let assets = Arc::new(AssetBindingService::new(
@@ -758,7 +765,6 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             serve_binding_backend_with_ai_search(
                 binding_listener,
                 storage.clone(),
-                auth,
                 resources,
                 Arc::new(SqliteKvBindingExecutor::new(
                     storage.clone(),
@@ -792,17 +798,16 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
         lock,
         root.join("packages/runtime"),
         storage.data_dir().runtime_dir(),
+        storage.data_dir().runtime_dir().join("ingress.sock"),
         PlatformReleaseMeta {
             version: "p5-search-gate".to_owned(),
         },
         Duration::from_secs(20),
         Redactor::new(),
-    )
-    .with_generation_auth(source_auth.clone())
-    .with_binding_generation_auth(binding_auth.clone());
+    );
     let supervisor_slot = Arc::new(Mutex::new(None));
-    let transport = WorkerdTransport::new(source_auth.clone(), supervisor_slot.clone())
-        .with_version_pins(version_pins.clone());
+    let transport =
+        WorkerdTransport::new(supervisor_slot.clone()).with_version_pins(version_pins.clone());
     let do_storage = storage
         .data_dir()
         .prepare_durable_object_storage(
@@ -810,6 +815,7 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             runtime.version_output(),
         )
         .unwrap();
+    #[cfg(unix)]
     let supervisor = Arc::new(WorkerdSupervisor::new(
         WorkerdSupervisorOptions {
             runtime,
@@ -819,13 +825,23 @@ async fn p5_real_vectorize_ai_search_and_markdown_matrix() {
             jitter: Arc::new(OsJitter),
             lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
         },
-        vec![
-            ExternalServiceAddress::loopback("runtime-source", source_addr).unwrap(),
-            ExternalServiceAddress::loopback("binding-backend", binding_addr).unwrap(),
-            ExternalServiceAddress::loopback("observability-backend", binding_addr).unwrap(),
-        ],
+        external_services,
         vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
-        vec![source_auth, binding_auth],
+    ));
+    #[cfg(windows)]
+    let supervisor = Arc::new(WorkerdSupervisor::new_with_mtls(
+        WorkerdSupervisorOptions {
+            runtime,
+            compiler,
+            config: runtime_config(),
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(OsJitter),
+            lease_path: Some(storage.data_dir().runtime_dir().join("p5-search.lease")),
+        },
+        external_services,
+        vec![DirectoryServicePath::local("do-storage", &do_storage).unwrap()],
+        Some(open_compute_runtime::HostExtensionBrokerRegistry::new()),
+        mtls,
     ));
     *supervisor_slot.lock().unwrap() = Some(supervisor.clone());
     supervisor.start();

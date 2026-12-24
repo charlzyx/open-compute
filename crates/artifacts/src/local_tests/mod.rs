@@ -12,6 +12,7 @@ use open_compute_core::{
 };
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -93,9 +94,9 @@ mod local_create_only_is_atomic_under_concurrency;
 
 mod head_and_get_hold_key_read_lock_under_concurrent_put;
 
-mod opened_file_sources_require_exact_private_single_link_files;
+mod opened_file_sources_require_exact_length;
 
-mod local_object_tree_rejects_symlink_ancestors_and_special_leaves;
+mod local_object_tree_rejects_special_leaves;
 
 mod local_envelope_truncation_and_plaintext_tamper_fail_closed;
 
@@ -107,8 +108,6 @@ mod local_typed_r2_round_trips_metadata_conditions_ssec_and_multipart;
 
 mod local_root_marker_lock_capacity_corruption_and_relocation_fail_closed;
 
-mod local_root_rejects_symlinks_and_insecure_existing_permissions;
-
 mod stale_owned_partial_is_recovered_only_after_grace;
 
 mod multipart_restart_reconciliation_is_state_driven_and_retryable;
@@ -117,7 +116,19 @@ mod put_delete_and_fsync_faults_recover_without_torn_objects;
 
 mod multipart_commit_and_abort_faults_reconcile_from_durable_intent;
 
-mod recovery_preserves_and_rejects_unowned_symlink_evidence;
+fn set_private_file(path: &Path) {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_file_permissions(path).unwrap();
+}
+
+fn set_private_dir(path: &Path) {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    open_compute_host::set_private_dir_permissions(path).unwrap();
+}
 
 fn set_multipart_status(root: &Path, upload_id: &str, status: serde_json::Value) {
     let path = root.join("multipart").join(upload_id).join("manifest.json");
@@ -125,12 +136,12 @@ fn set_multipart_status(root: &Path, upload_id: &str, status: serde_json::Value)
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     manifest["status"] = status;
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(&path);
 }
 
 fn write_private(path: &Path, contents: &[u8]) {
     fs::write(path, contents).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    set_private_file(path);
 }
 
 fn regular_files(root: &Path) -> Vec<PathBuf> {

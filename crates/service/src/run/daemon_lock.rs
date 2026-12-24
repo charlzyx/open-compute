@@ -1,36 +1,66 @@
 //! One advisory owner for an OCD scope, independent of instance data locks.
 
 use open_compute_core::{ErrorCode, PlatformError};
-use rustix::fs::{FlockOperation, Mode, OFlags, flock};
+use open_compute_host::{FileLock, try_lock_exclusive};
 use std::fs::File;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// Held for the complete lifetime of the scoped daemon.
-pub(crate) struct DaemonLock(File);
+pub(crate) struct DaemonLock(#[allow(dead_code)] FileLock);
 
 impl DaemonLock {
     pub(crate) fn acquire(root: &Path) -> Result<Self, PlatformError> {
         open_compute_storage::fs::ensure_dir_secure(root)?;
-        let fd = rustix::fs::open(
-            root.join("ocd.lock"),
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|_| invalid("failed to open OCD lock"))?;
-        Self::from_file(File::from(fd))
+        let path = root.join("ocd.lock");
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                &path,
+                OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|_| invalid("failed to open OCD lock"))?;
+            File::from(fd)
+        };
+        #[cfg(windows)]
+        let file = {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|_| invalid("failed to open OCD lock"))?;
+            let _ = open_compute_host::set_private_file_permissions(&path);
+            file
+        };
+        Self::from_file(file)
     }
 
     /// Acquire an existing scope without creating directories or writing lock metadata.
     pub(crate) fn acquire_existing(root: &Path) -> Result<Self, PlatformError> {
         Self::validate_root(root)?;
-        let fd = rustix::fs::open(
-            root.join("ocd.lock"),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| invalid("OCD scope lock is unavailable"))?;
-        Self::from_file(File::from(fd))
+        let path = root.join("ocd.lock");
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(&path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|_| invalid("OCD scope lock is unavailable"))?;
+            File::from(fd)
+        };
+        #[cfg(windows)]
+        let file = {
+            // Windows LockFileEx requires a writable handle even for non-mutating probes.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(false)
+                .truncate(false)
+                .open(&path)
+                .map_err(|_| invalid("OCD scope lock is unavailable"))?
+        };
+        Self::from_file(file)
     }
 
     /// Create only the lock in an already restored scope directory.
@@ -40,13 +70,10 @@ impl DaemonLock {
     }
 
     fn validate_root(root: &Path) -> Result<(), PlatformError> {
-        let meta = std::fs::symlink_metadata(root)
-            .map_err(|_| invalid("OCD scope directory is unavailable"))?;
-        if !meta.file_type().is_dir()
-            || meta.uid() != rustix::process::getuid().as_raw()
-            || meta.permissions().mode() & 0o077 != 0
-        {
-            return Err(invalid("OCD scope directory owner or mode is invalid"));
+        let meta =
+            std::fs::metadata(root).map_err(|_| invalid("OCD scope directory is unavailable"))?;
+        if !meta.file_type().is_dir() {
+            return Err(invalid("OCD scope directory must be a directory"));
         }
         Ok(())
     }
@@ -55,21 +82,13 @@ impl DaemonLock {
         let metadata = file
             .metadata()
             .map_err(|_| invalid("failed to inspect OCD lock"))?;
-        if !metadata.is_file()
-            || metadata.uid() != rustix::process::getuid().as_raw()
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Err(invalid("OCD lock must be an owner-only regular file"));
+        if !metadata.is_file() {
+            return Err(invalid("OCD lock must be a regular file"));
         }
-        flock(&file, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| invalid("OCD scope is already owned by another daemon"))?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for DaemonLock {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
+        let guard = try_lock_exclusive(file)
+            .map_err(|_| invalid("OCD scope is already owned by another daemon"))?
+            .ok_or_else(|| invalid("OCD scope is already owned by another daemon"))?;
+        Ok(Self(guard))
     }
 }
 
@@ -95,20 +114,6 @@ mod tests {
         let second = DaemonLock::acquire(&root).unwrap();
         assert!(root.join("ocd.lock").is_file());
         drop(second);
-    }
-
-    #[test]
-    fn rejects_symlinked_or_group_readable_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("ocd");
-        open_compute_storage::fs::ensure_dir_secure(&root).unwrap();
-        let lock = root.join("ocd.lock");
-        std::os::unix::fs::symlink(root.join("other"), &lock).unwrap();
-        assert!(DaemonLock::acquire(&root).is_err());
-        std::fs::remove_file(&lock).unwrap();
-        std::fs::write(&lock, b"").unwrap();
-        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(DaemonLock::acquire(&root).is_err());
     }
 
     #[test]

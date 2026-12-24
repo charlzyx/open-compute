@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
-    let (_tmp, root) = unique_root();
+    let (tmp, root) = unique_root();
     let config = storage_config(&root);
     let storage = PlatformStorage::bootstrap(&config, &SystemClock).unwrap();
     let scheduler_path = storage.data_dir().ensure_scheduler_db().unwrap();
@@ -124,13 +124,8 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         .join(account.to_string())
         .join(vectorize.id.to_string());
     fs::create_dir_all(&vectorize_root).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
     fs::write(vectorize_root.join("data.sqlite"), b"").unwrap();
-    fs::set_permissions(
-        vectorize_root.join("data.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&vectorize_root.join("data.sqlite"), 0o600).unwrap();
     let mut vectorize_connection = Connection::open(vectorize_root.join("data.sqlite")).unwrap();
     crate::schema_migrations::migrate_to_for_test(
         &mut vectorize_connection,
@@ -141,7 +136,7 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         .execute(
             "INSERT INTO index_meta(singleton, resource_id, dimensions, metric, quota_vectors,
                quota_bytes) VALUES(1, ?1, 32, 'cosine', 100, 16777216)",
-            rusqlite::params![vectorize.id.to_string()],
+            rusqlite::params![vectorize.id],
         )
         .unwrap();
     drop(vectorize_connection);
@@ -180,11 +175,7 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         .join(ai_search.id.to_string());
     fs::create_dir_all(&ai_search_root).unwrap();
     fs::write(ai_search_root.join("data.sqlite"), b"").unwrap();
-    fs::set_permissions(
-        ai_search_root.join("data.sqlite"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    sfs::chmod(&ai_search_root.join("data.sqlite"), 0o600).unwrap();
     let mut ai_search_connection = Connection::open(ai_search_root.join("data.sqlite")).unwrap();
     crate::schema_migrations::migrate_to_for_test(
         &mut ai_search_connection,
@@ -198,7 +189,7 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
                keyword_enabled, active_index_generation, active_epoch, config_generation,
                created_at_ms, updated_at_ms)
              VALUES(1, ?1, ?2, X'7B7D', X'7B7D', 0, 0, 1, 1, 1, 1, 0, 0)",
-            rusqlite::params![ai_search.id.to_string(), [7u8; 32].as_slice()],
+            rusqlite::params![ai_search.id, [7u8; 32].as_slice()],
         )
         .unwrap();
     drop(ai_search_connection);
@@ -312,23 +303,154 @@ fn p1_schema_inspection_checks_current_kv_and_d1_files_without_mutation() {
         crate::schema_inspection::inspect_current_schema(&data_dir, &control, 5_000).unwrap(),
         owned
     );
-    let directory = kv_paths.namespace_dir(account, kv.id);
-    let relocated = directory.with_extension("held");
-    fs::rename(&directory, &relocated).unwrap();
-    std::os::unix::fs::symlink(&relocated, &directory).unwrap();
-    assert_eq!(
-        crate::schema_inspection::inspect_current_schema(&data_dir, &control, 5_000)
-            .unwrap_err()
-            .code(),
-        ErrorCode::PathInvalid
+    reject_resource_restore_faults(
+        &prepared,
+        &sfs::canonicalize_local(tmp.path()).unwrap(),
+        key.fingerprint(),
+        &root,
     );
-    fs::remove_file(&directory).unwrap();
-    fs::rename(&relocated, &directory).unwrap();
+    drop(prepared);
     let file = kv_paths.database_path(account, kv.id);
     fs::remove_file(&file).unwrap();
+    let control_before = fs::read(data_dir.control_db_path()).unwrap();
+    let error =
+        crate::platform_snapshot::prepare_platform_snapshot(&data_dir, &request).unwrap_err();
+    assert_eq!(error.message(), "snapshot resource enumeration failed");
+    assert_eq!(
+        fs::read(data_dir.control_db_path()).unwrap(),
+        control_before
+    );
+    assert_eq!(
+        fs::read_dir(data_dir.backup_staging_dir()).unwrap().count(),
+        0
+    );
     assert!(crate::schema_inspection::inspect_current_schema(&data_dir, &control, 5_000).is_err());
     assert!(
         !file.exists(),
         "inspection must not recreate missing authority"
     );
+}
+
+fn reject_resource_restore_faults(
+    prepared: &crate::platform_snapshot::PreparedPlatformSnapshot,
+    parent: &Path,
+    key_fingerprint: &str,
+    source: &Path,
+) {
+    use crate::platform_restore::RestoreTarget;
+    use open_compute_core::SnapshotFileRole;
+    use sha2::{Digest as _, Sha256};
+
+    for (fault, role, sql, corrupt_sqlite) in [
+        ("omitted-kv", SnapshotFileRole::KvSqlite, None, false),
+        (
+            "invalid-storage-key",
+            SnapshotFileRole::ControlSqlite,
+            Some("UPDATE kv_namespaces SET storage_key='v1/wrong/data.sqlite'"),
+            false,
+        ),
+        (
+            "foreign-kv",
+            SnapshotFileRole::KvSqlite,
+            Some("UPDATE kv_meta SET value=?1 WHERE key='resource_id'"),
+            false,
+        ),
+        (
+            "foreign-d1",
+            SnapshotFileRole::D1Sqlite,
+            Some("UPDATE __open_compute_meta SET value=?1 WHERE key='resource_id'"),
+            false,
+        ),
+        (
+            "foreign-vectorize",
+            SnapshotFileRole::VectorizeSqlite,
+            Some("UPDATE index_meta SET resource_id=CAST(?1 AS TEXT)"),
+            false,
+        ),
+        (
+            "foreign-ai-search",
+            SnapshotFileRole::AiSearchSqlite,
+            Some("UPDATE instance_meta SET resource_id=CAST(?1 AS TEXT)"),
+            false,
+        ),
+        ("corrupt-sqlite", SnapshotFileRole::D1Sqlite, None, true),
+    ] {
+        let target = parent.join(fault);
+        let restore = RestoreTarget::acquire(&target).unwrap();
+        let staging = restore.staging_root().to_path_buf();
+        let mut manifest = prepared.manifest.clone();
+        let changed_path = manifest
+            .files
+            .iter()
+            .find(|entry| entry.role == role)
+            .unwrap()
+            .restore_path
+            .clone();
+        let source_before = fs::read(source.join(&changed_path)).unwrap();
+        if fault == "omitted-kv" {
+            manifest.files.retain(|entry| entry.role != role);
+        }
+        for entry in &mut manifest.files {
+            let original = prepared
+                .files
+                .iter()
+                .find(|f| f.entry.restore_path == entry.restore_path)
+                .unwrap();
+            let destination = restore.destination_for(&entry.restore_path).unwrap();
+            fs::copy(&original.staging_path, &destination).unwrap();
+            if entry.role != role {
+                continue;
+            }
+            if let Some(sql) = sql {
+                let db = Connection::open(&destination).unwrap();
+                let updated = if role == SnapshotFileRole::ControlSqlite {
+                    // Model corrupt catalog data while keeping the schema intact.
+                    db.set_db_config(
+                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+                        false,
+                    )
+                    .unwrap();
+                    db.execute(sql, []).unwrap()
+                } else {
+                    let foreign = ResourceId::generate().to_string();
+                    db.execute(sql, [foreign.as_bytes()]).unwrap()
+                };
+                assert_eq!(updated, 1, "{fault}");
+                db.close().unwrap();
+            }
+            if corrupt_sqlite {
+                fs::write(&destination, b"not a SQLite database").unwrap();
+            }
+            let bytes = fs::read(&destination).unwrap();
+            entry.size = bytes.len() as u64;
+            entry.sha256 = hex::encode(Sha256::digest(bytes));
+        }
+        let staged_before = fs::read(staging.join(&changed_path)).ok();
+        let error = restore
+            .validate_and_publish(&manifest, key_fingerprint, 5_000, b"{}")
+            .expect_err(fault);
+        assert_eq!(
+            error.code(),
+            ErrorCode::RestoreInvalid,
+            "{fault}: {error:?}"
+        );
+        let expected = if corrupt_sqlite {
+            "restore staged SQLite file is invalid"
+        } else {
+            "restore resource catalog is invalid"
+        };
+        assert_eq!(error.message(), expected, "{fault}");
+        assert!(!target.exists(), "{fault}");
+        assert!(!staging.join("operations").exists(), "{fault}");
+        assert_eq!(
+            fs::read(staging.join(&changed_path)).ok(),
+            staged_before,
+            "{fault}"
+        );
+        assert_eq!(
+            fs::read(source.join(&changed_path)).unwrap(),
+            source_before,
+            "{fault}"
+        );
+    }
 }

@@ -51,8 +51,8 @@ impl GatewayProcess {
         let lease_path = self.gateway_dir.join("run/caddy.lease");
         let mut backoff = Duration::from_secs(1);
         loop {
-            let (image, digest) = self.package.caddy()?;
-            PersistentHostProcess::recover_orphan(&lease_path, digest)?;
+            let image = self.package.caddy()?;
+            PersistentHostProcess::recover_orphan(&lease_path)?;
             let domains = self.control.domains()?;
             crate::gateway_certificates::check_certified_domains(&self.gateway_dir, &domains)?;
             let snapshot = crate::gateway_control::confirmed_snapshot(
@@ -72,35 +72,59 @@ impl GatewayProcess {
             if snapshot.is_none() {
                 args.extend([OsString::from("--adapter"), OsString::from("caddyfile")]);
             }
+            let mut environment = vec![
+                (
+                    OsString::from("HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CONFIG_HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_DATA_HOME"),
+                    self.gateway_dir.clone().into_os_string(),
+                ),
+                (
+                    OsString::from("XDG_CACHE_HOME"),
+                    tmp_dir.clone().into_os_string(),
+                ),
+                (OsString::from("TMPDIR"), tmp_dir.clone().into_os_string()),
+                (OsString::from("TMP"), tmp_dir.clone().into_os_string()),
+                (OsString::from("TEMP"), tmp_dir.clone().into_os_string()),
+            ];
+            #[cfg(windows)]
+            {
+                environment.push((
+                    OsString::from("LOCALAPPDATA"),
+                    self.gateway_dir.clone().into_os_string(),
+                ));
+                environment.push((
+                    OsString::from("APPDATA"),
+                    self.gateway_dir.clone().into_os_string(),
+                ));
+                // Winsock requires SystemRoot/WINDIR to load mswsock.dll service providers.
+                for key in ["SystemRoot", "WINDIR", "SYSTEMDRIVE"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        environment.push((OsString::from(key), value));
+                    }
+                }
+            }
             let process = PersistentHostProcess::spawn(
                 &image,
                 PersistentHostProcessSpec {
                     args,
-                    environment: vec![
-                        (
-                            OsString::from("HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_CONFIG_HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_DATA_HOME"),
-                            self.gateway_dir.clone().into_os_string(),
-                        ),
-                        (
-                            OsString::from("XDG_CACHE_HOME"),
-                            tmp_dir.clone().into_os_string(),
-                        ),
-                        (OsString::from("TMPDIR"), tmp_dir.clone().into_os_string()),
-                        (OsString::from("TMP"), tmp_dir.clone().into_os_string()),
-                        (OsString::from("TEMP"), tmp_dir.clone().into_os_string()),
-                    ],
+                    environment,
                     working_directory: self.gateway_dir.clone(),
+                    #[cfg(unix)]
                     private_fds: Vec::new(),
+                    #[cfg(windows)]
+                    stdin_handle: None,
+                    #[cfg(windows)]
+                    private_handles: Vec::new(),
+                    #[cfg(windows)]
+                    drain_handle_env: None,
                     lease_path: lease_path.clone(),
-                    binary_sha256: digest.to_owned(),
                     redactor: self.redactor.clone(),
                 },
             )?;

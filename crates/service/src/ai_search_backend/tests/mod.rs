@@ -6,7 +6,7 @@ use crate::cloudflare_v4::{router as v4_router, storage_router};
 use crate::health::HealthCoordinator;
 use crate::http::{HttpState, REQUEST_ID_HEADER};
 use crate::metrics::MetricsRegistry;
-use crate::p3_3_test_support::RuntimeFeatureFixture;
+use crate::runtime_feature_fixture::RuntimeFeatureFixture;
 use crate::search_api::SearchApiState;
 use crate::snapshot_pins::SnapshotPins;
 use axum::body::to_bytes;
@@ -83,27 +83,27 @@ impl SearchBehaviorFixture {
     }
 
     async fn create_with_r2() -> Self {
-        let executable = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ocd");
-        assert!(executable.is_file(), "missing test ocd at {executable:?}");
-        Self::create_with_parser(executable).await
+        Self::create_with_parser(Self::test_ocd()).await
     }
 
     async fn create_with_manual_provider(endpoint: String) -> Self {
-        let executable = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("ocd");
-        assert!(executable.is_file(), "missing test ocd at {executable:?}");
-        Self::create_with_parser_and_manual_endpoint(executable, endpoint).await
+        Self::create_with_parser_and_manual_endpoint(Self::test_ocd(), endpoint).await
+    }
+
+    fn test_ocd() -> PathBuf {
+        let harness = std::env::current_exe().unwrap();
+        // Cargo puts the harness under deps/ or build/ in the profile directory.
+        harness
+            .ancestors()
+            .find(|directory| {
+                directory
+                    .file_name()
+                    .is_some_and(|name| name == "deps" || name == "build")
+            })
+            .and_then(std::path::Path::parent)
+            .map(|profile| profile.join("ocd"))
+            .filter(|executable| executable.is_file())
+            .unwrap_or_else(|| panic!("missing test ocd for harness at {harness:?}"))
     }
 
     async fn create_with_parser(parser_executable: PathBuf) -> Self {
@@ -541,3 +541,6 @@ fn search_call(instance: Option<&str>, payload: Value) -> JsonCall {
 mod keyword_search_covers_filters_context_metadata_and_rejection_paths;
 
 mod namespace_behavior_covers_list_federation_updates_stats_and_empty_delete;
+
+mod maintenance_regressions;
+mod official_stats_regressions;

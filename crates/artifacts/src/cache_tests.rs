@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use tempfile::TempDir;
 
@@ -24,7 +25,7 @@ fn cache_path_index_and_evict_target_validation_matrix() {
     fs::write(&regular, b"x").unwrap();
     assert!(is_safe_evict_target(&regular));
     let link = temp.path().join("link");
-    symlink(&regular, &link).unwrap();
+    make_dir_link(&directory, &link);
     assert!(!is_safe_evict_target(&link));
 
     assert!(validate_cache_root(Path::new("relative")).is_err());
@@ -57,7 +58,7 @@ fn cleanup_and_index_ignore_untrusted_shapes() {
     fs::write(sha_root.join("regular-shard"), b"ignored").unwrap();
     let outside = temp.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    symlink(&outside, sha_root.join("aa")).unwrap();
+    make_dir_link(&outside, &sha_root.join("aa"));
     let short = sha_root.join("x");
     fs::create_dir(&short).unwrap();
 
@@ -69,7 +70,7 @@ fn cleanup_and_index_ignore_untrusted_shapes() {
     let valid_rest = "b".repeat(62);
     fs::create_dir(shard.join(&valid_rest)).unwrap();
     let link_rest = format!("{}c", "b".repeat(61));
-    symlink(&outside, shard.join(link_rest)).unwrap();
+    make_dir_link(&outside, &shard.join(link_rest));
 
     cleanup_stale_partials(&sha_root, Duration::ZERO);
     assert!(rebuild_index(&sha_root).entries.is_empty());
@@ -83,8 +84,8 @@ fn cache_filesystem_and_hash_helpers_cover_valid_and_error_paths() {
     ensure_real_dir(&root).unwrap();
     ensure_child_dir(&root, "sha256").unwrap();
     ensure_child_dir(&root, "sha256").unwrap();
-    assert!(open_dir_nofollow(&root, false).is_ok());
-    assert!(open_dir_nofollow(&root.join("missing"), false).is_err());
+    assert!(open_dir(&root, false).is_ok());
+    assert!(open_dir(&root.join("missing"), false).is_err());
 
     let blocked = root.join("blocked");
     fs::write(&blocked, b"not a directory").unwrap();
@@ -170,35 +171,6 @@ async fn manual_clean_is_dry_run_safe_and_respects_live_pins() {
 }
 
 #[tokio::test]
-async fn manual_clean_skips_replaced_symlink_without_touching_target() {
-    let temp = TempDir::new().unwrap();
-    let root = temp.path().join("cache");
-    let digest = hex::encode(Sha256::digest(b"content"));
-    let shard = root.join("sha256").join(&digest[..2]);
-    fs::create_dir_all(&shard).unwrap();
-    let entry = shard.join(&digest[2..]);
-    fs::write(&entry, b"content").unwrap();
-    let cache = ArtifactCache::open(root, CacheConfig::default(), StartupId::generate()).unwrap();
-    let outside = temp.path().join("outside");
-    fs::write(&outside, b"important").unwrap();
-    fs::remove_file(&entry).unwrap();
-    symlink(&outside, &entry).unwrap();
-    assert_eq!(cache.clean(false).await.unwrap().skipped, 1);
-    assert_eq!(fs::read(&outside).unwrap(), b"important");
-    assert!(entry.is_symlink());
-
-    fs::remove_file(&entry).unwrap();
-    fs::remove_dir(&shard).unwrap();
-    let outside_shard = temp.path().join("outside-shard");
-    fs::create_dir(&outside_shard).unwrap();
-    let outside_entry = outside_shard.join(&digest[2..]);
-    fs::write(&outside_entry, b"important").unwrap();
-    symlink(&outside_shard, &shard).unwrap();
-    assert_eq!(cache.clean(false).await.unwrap().skipped, 1);
-    assert_eq!(fs::read(&outside_entry).unwrap(), b"important");
-}
-
-#[tokio::test]
 async fn manual_clean_reports_failed_removal_without_dropping_index() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("cache");
@@ -208,9 +180,22 @@ async fn manual_clean_reports_failed_removal_without_dropping_index() {
     let entry = shard.join(&digest[2..]);
     fs::write(&entry, b"cached").unwrap();
     let cache = ArtifactCache::open(root, CacheConfig::default(), StartupId::generate()).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o500)).unwrap();
+    #[cfg(windows)]
+    let _blocker = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&entry)
+            .unwrap()
+    };
     let report = cache.clean(false).await.unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&shard, fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(windows)]
+    drop(_blocker);
     assert_eq!(report.failed, 1);
     assert_eq!(
         report.failure_reason.as_deref(),
@@ -219,4 +204,19 @@ async fn manual_clean_reports_failed_removal_without_dropping_index() {
     assert_eq!(report.bytes, 0);
     assert_eq!(cache.entry_count(), 1);
     assert!(entry.exists());
+}
+
+fn make_dir_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }

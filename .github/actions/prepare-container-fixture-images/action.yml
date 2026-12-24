@@ -1,6 +1,12 @@
 name: Prepare Container fixture images
 description: Verify this run's native image artifacts and expose image-only build inputs
 
+inputs:
+  run-id:
+    description: Fixture producer run whose provenance the caller already verified; defaults to this run
+    required: false
+    default: ""
+
 outputs:
   directory:
     description: Verified OCI graphs and Docker bootstrap archives
@@ -22,7 +28,9 @@ runs:
           ARM64) architecture=arm64 ;;
           *) echo 'Unsupported Container fixture host architecture' >&2; exit 1 ;;
         esac
-        directory="$(python3 -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')/p23-fixture-images"
+        python_bin="$(command -v python3 || command -v python || true)"
+        test -n "$python_bin"
+        directory="$("$python_bin" -c 'import os; print(os.path.realpath(os.environ["RUNNER_TEMP"]))')/p23-fixture-images"
         test ! -e "$directory"
         echo "architecture=$architecture" >> "$GITHUB_OUTPUT"
         echo "directory=$directory" >> "$GITHUB_OUTPUT"
@@ -30,6 +38,8 @@ runs:
       with:
         name: p23-images-${{ steps.platform.outputs.architecture }}
         path: ${{ steps.platform.outputs.directory }}
+        run-id: ${{ inputs.run-id || github.run_id }}
+        github-token: ${{ github.token }}
     - name: Verify current sources, OCI graphs and bootstrap archives
       id: verify
       shell: bash
@@ -41,7 +51,9 @@ runs:
         umask 077
         input="$IMAGE_DIRECTORY/build-input.json"
         test ! -e "$input"
-        python3 -I -B test/containers-fixture/consume-images.py \
+        python_bin="$(command -v python3 || command -v python || true)"
+        test -n "$python_bin"
+        "$python_bin" -I -B test/containers-fixture/consume-images.py \
           --directory "$IMAGE_DIRECTORY" --architecture "$IMAGE_ARCHITECTURE" > "$input"
         echo "OPEN_COMPUTE_TEST_CONTAINERS_INPUT=$input" >> "$GITHUB_ENV"
         echo "input=$input" >> "$GITHUB_OUTPUT"

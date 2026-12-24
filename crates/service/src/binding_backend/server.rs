@@ -1,26 +1,17 @@
 use super::*;
 
-/// Bind the private binding backend to an ephemeral IPv4 loopback port.
-pub async fn bind_binding_backend() -> Result<TcpListener, PlatformError> {
-    TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-        .await
-        .map_err(|_| {
-            PlatformError::new(
-                ErrorCode::RuntimeUnavailable,
-                "failed to bind private binding backend listener",
-            )
-        })
+/// Bind the private binding backend to an private Unix socket.
+#[cfg(unix)]
+pub async fn bind_binding_backend(
+    path: &std::path::Path,
+) -> Result<crate::http::PrivateUnixListener, PlatformError> {
+    crate::http::PrivateUnixListener::bind(path.to_owned())
 }
 
 /// Serve every composed product plane on the private binding listener.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "transport boundary inputs mirror the wire contract"
-)]
 pub async fn serve_binding_backend(
-    listener: TcpListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
-    auth: GenerationAuthRegistry,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
@@ -35,7 +26,6 @@ pub async fn serve_binding_backend(
     serve_binding_backend_inner(
         listener,
         storage,
-        auth,
         pins,
         executor,
         metrics,
@@ -60,14 +50,9 @@ pub async fn serve_binding_backend(
 }
 
 /// Serve every product plane plus the version-scoped static-assets binding backend.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "transport boundary inputs mirror the wire contract"
-)]
 pub async fn serve_binding_backend_with_assets(
-    listener: TcpListener,
+    listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
-    auth: GenerationAuthRegistry,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
@@ -86,7 +71,6 @@ pub async fn serve_binding_backend_with_assets(
     serve_binding_backend_inner(
         listener,
         storage,
-        auth,
         pins,
         executor,
         metrics,
@@ -110,14 +94,9 @@ pub async fn serve_binding_backend_with_assets(
     .await
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "transport boundary inputs mirror the wire contract"
-)]
 pub(super) async fn serve_binding_backend_inner(
-    listener: TcpListener,
+    #[cfg_attr(windows, allow(unused_mut))] mut listener: crate::http::InternalListener,
     storage: Arc<PlatformStorage>,
-    auth: GenerationAuthRegistry,
     pins: ResourcePins,
     executor: Arc<dyn KvBindingExecutor>,
     metrics: Option<Arc<MetricsRegistry>>,
@@ -180,7 +159,6 @@ pub(super) async fn serve_binding_backend_inner(
     let browser_shutdown = browser.clone();
     let state = BackendState {
         storage,
-        auth,
         pins,
         executor,
         metrics,
@@ -252,16 +230,20 @@ pub(super) async fn serve_binding_backend_inner(
         let _ = vectorize_task.await;
         let _ = ai_search_task.await;
     };
-    axum::serve(
-        crate::http::nodelay_listener(listener),
-        router.into_make_service(),
-    )
-    .with_graceful_shutdown(managed_shutdown)
-    .await
-    .map_err(|_| {
-        PlatformError::new(
-            ErrorCode::RuntimeUnavailable,
-            "private binding backend listener failed",
-        )
-    })
+    #[cfg(unix)]
+    {
+        axum::serve(listener.take_listener()?, router.into_make_service())
+            .with_graceful_shutdown(managed_shutdown)
+            .await
+            .map_err(|_| {
+                PlatformError::new(
+                    ErrorCode::RuntimeUnavailable,
+                    "private binding backend listener failed",
+                )
+            })
+    }
+    #[cfg(windows)]
+    {
+        listener.serve(router, managed_shutdown).await
+    }
 }

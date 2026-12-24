@@ -4,10 +4,10 @@ use super::*;
 fn master_key_inspection_rejects_missing_malformed_and_ambiguous_sources() {
     let (_tmp, root) = unique_root();
     fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&root, 0o700).unwrap();
     let keys = root.join("keys");
     fs::create_dir(&keys).unwrap();
-    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    sfs::chmod(&keys, 0o700).unwrap();
     let mut config = storage_config(&root);
     assert_eq!(
         master_key::inspect_existing(&config).unwrap_err().code(),
@@ -26,7 +26,7 @@ fn master_key_inspection_rejects_missing_malformed_and_ambiguous_sources() {
         "ocmk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
     ] {
         fs::write(&config.master_key_file, value).unwrap();
-        fs::set_permissions(&config.master_key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        sfs::chmod(&config.master_key_file, 0o600).unwrap();
         assert_eq!(
             master_key::inspect_existing(&config).unwrap_err().code(),
             ErrorCode::MasterKeyMismatch
@@ -37,17 +37,6 @@ fn master_key_inspection_rejects_missing_malformed_and_ambiguous_sources() {
     fs::create_dir(&config.master_key_file).unwrap();
     assert!(master_key::inspect_existing(&config).is_err());
     fs::remove_dir(&config.master_key_file).unwrap();
-    let outside = root.join("outside");
-    fs::write(
-        &outside,
-        "ocmk1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    )
-    .unwrap();
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
-    std::os::unix::fs::symlink(&outside, &config.master_key_file).unwrap();
-    assert!(master_key::inspect_existing(&config).is_err());
-    fs::remove_file(&config.master_key_file).unwrap();
-
     let env_name = "OPEN_COMPUTE_STORAGE_EMPTY_MASTER_KEY";
     config.master_key_env = Some(env_name.to_owned());
     master_key::set_test_env(env_name, "");

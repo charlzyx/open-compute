@@ -17,11 +17,16 @@ use std::{
 };
 use tokio::sync::{Mutex, oneshot};
 
+#[path = "directory_engine.rs"]
+mod directory_engine;
 #[path = "recovery.rs"]
 mod recovery;
+#[path = "sidecar_engine.rs"]
+mod sidecar_engine;
 #[path = "snapshot_engine.rs"]
 mod snapshot_engine;
 pub(super) use recovery::helper_input;
+use sidecar_engine::sidecar;
 
 #[derive(Default)]
 struct MockEngine {
@@ -45,6 +50,10 @@ struct MockEngine {
     stop_signals: Mutex<Vec<(String, String)>>,
     stop_seconds: Mutex<Vec<u64>>,
     imports: Mutex<Vec<Vec<u8>>>,
+    directory_uploads: Mutex<Vec<(String, Vec<u8>)>>,
+    directory_volumes: Mutex<BTreeMap<String, Value>>,
+    directory_helper_exit: AtomicU64,
+    directory_upload_failure: AtomicBool,
     import_failure: AtomicBool,
     image_overrides: Mutex<BTreeMap<String, (u16, Value)>>,
     exec_requests: Mutex<Vec<Value>>,
@@ -62,9 +71,15 @@ struct MockEngine {
     marker_archive_error_once: AtomicBool,
     marker_archive_exited: AtomicBool,
     marker_archive_calls: AtomicU64,
+    marker_health: Mutex<Vec<Value>>,
     helper_volume_override: Mutex<Option<(u16, Value)>>,
     helper_archive_override: Mutex<Option<(u16, Vec<u8>)>>,
     helper_image_archive_override: Mutex<Option<(u16, Vec<u8>)>>,
+    sidecar_profile_override: Mutex<Option<(u16, Vec<u8>)>>,
+    sidecar_auth_delay: Mutex<Option<std::time::Duration>>,
+    sidecar_auth_rejections: AtomicU64,
+    sidecar_callback_auth_status: AtomicU16,
+    sidecar_profile_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 fn image_config() -> Value {
@@ -154,6 +169,9 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
         state.exec_inspect_started.notify_one();
         gate.notified().await;
     }
+    if let Some(response) = directory_engine::handle(&state, &method, &path, &bytes).await {
+        return response;
+    }
     if let Some(response) = snapshot_engine::handle(&state, &method, &path, &query).await {
         return response;
     }
@@ -178,6 +196,38 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
             .body(Body::from_stream(futures::stream::iter(
                 chunks.map(Ok::<_, std::convert::Infallible>),
             )))
+            .unwrap();
+    }
+    if method == Method::PUT
+        && path.ends_with("/archive")
+        && (query
+            .get("path")
+            .is_some_and(|path| path.starts_with("/open-compute-directories/"))
+            || (query.get("path").map(String::as_str) == Some("/")
+                && state.containers.lock().await.values().any(|container| {
+                    path.split('/').nth(2) == container["Id"].as_str()
+                        && container
+                            .pointer("/Config/Labels/dev.open-compute.container.role")
+                            .and_then(Value::as_str)
+                            == Some("directory-archive")
+                })))
+    {
+        state
+            .directory_uploads
+            .lock()
+            .await
+            .push((query["path"].clone(), bytes.to_vec()));
+        return Response::builder()
+            .status(
+                if state.directory_upload_failure.swap(false, Ordering::SeqCst)
+                    || directory_engine::parent_link_escapes(&bytes)
+                {
+                    500
+                } else {
+                    200
+                },
+            )
+            .body(Body::empty())
             .unwrap();
     }
     if let Some(upgraded) = upgraded {
@@ -272,7 +322,7 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
     let (status, value) = if path == "/info" {
         (
             200,
-            json!({"ServerVersion":"29.4.0","Architecture":"amd64","OSType":"linux","Driver":"overlay2","CgroupVersion":"2","SecurityOptions":["name=seccomp,profile=builtin"]}),
+            json!({"ServerVersion":"29.4.0","Architecture":"amd64","OSType":"linux","Driver":"overlay2","DockerRootDir":"/docker","CgroupVersion":"2","SecurityOptions":["name=seccomp,profile=builtin"]}),
         )
     } else if path == "/version" {
         (200, json!({"Version":"29.4.0", "ApiVersion":"1.54"}))
@@ -354,9 +404,11 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
                 effective["Labels"] = json!(labels);
                 let sequence = state.next_container.fetch_add(1, Ordering::Relaxed);
                 let id = hex::encode(Sha256::digest(format!("{}:{sequence}", slot.key())));
-                let value = json!({"Id":id,"Image":body["Image"],"Config":effective,
+                let value = json!({"Id":id,"Name":format!("/{}",slot.key()),"Image":body["Image"],"Config":effective,
+                "GraphDriver":{"Name":"overlay2","Data":{"UpperDir":format!("/docker/overlay2/{id}/diff")}},
                 "Mounts":helper_input::mounts_from_request(&host),
-                "HostConfig":host,"State":{"Running":false,"Paused":false,"StartedAt":"2026-10-10T00:00:00Z"},
+                "HostConfig":host,"State":{"Running":false,"Paused":false,"Status":"created","ExitCode":0,"Pid":0,
+                "StartedAt":if effective.pointer("/Labels/dev.open-compute.container.role").and_then(Value::as_str)==Some("directory-archive") {"0001-01-01T00:00:00Z"} else {"2026-10-10T00:00:00Z"}},
                 "NetworkSettings":{"Ports":{"39001/tcp":[{"HostIp":"0.0.0.0","HostPort":state.published_port.load(Ordering::Relaxed).to_string()}]}}});
                 slot.insert(value);
                 (201, json!({"Id":id,"Warnings":[]}))
@@ -379,15 +431,35 @@ async fn engine(State(state): State<Arc<MockEngine>>, mut request: Request) -> R
             }
         } else if parts.get(3) == Some(&"json") {
             match containers.get(name) {
-                Some(value) => (200, value.clone()),
+                Some(value) => {
+                    let mut value = value.clone();
+                    if value.pointer("/Config/Healthcheck").is_some() {
+                        let mut health = state.marker_health.lock().await;
+                        value["State"]["Health"] = if health.len() > 1 {
+                            health.remove(0)
+                        } else {
+                            health
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| json!({"Status":"healthy"}))
+                        };
+                    }
+                    (200, value)
+                }
                 None => (404, json!({"message":"raw-private-details"})),
             }
         } else if parts.get(3) == Some(&"wait") {
-            (200, json!({"StatusCode":0}))
+            (
+                200,
+                json!({"StatusCode":containers.get(name).and_then(|value| value.pointer("/State/ExitCode")).and_then(Value::as_u64).unwrap_or(0)}),
+            )
         } else if parts.get(3) == Some(&"start") {
             match containers.get_mut(name) {
                 Some(value) => {
-                    value["State"]["Running"] = true.into();
+                    directory_engine::start(
+                        value,
+                        state.directory_helper_exit.load(Ordering::SeqCst),
+                    );
                     (204, Value::Null)
                 }
                 None => (404, Value::Null),
@@ -1557,63 +1629,6 @@ async fn materialization_checks_staging_before_engine_import(
         std::fs::read_dir(directory).unwrap().count(),
         directory_entries
     );
-}
-
-async fn sidecar(State(state): State<Arc<MockEngine>>, mut request: Request) -> Response<Body> {
-    let credentials = state.credentials.lock().await;
-    let authorized = credentials.as_ref().is_some_and(|credentials| {
-        request
-            .headers()
-            .get("X-Open-Compute-Container-Control")
-            .and_then(|v| v.to_str().ok())
-            == Some(credentials.control_token.as_str())
-    });
-    if !authorized {
-        return Response::builder().status(401).body(Body::empty()).unwrap();
-    }
-    let callback_token = credentials.as_ref().unwrap().callback_token.clone();
-    drop(credentials);
-    let path = request.uri().path();
-    if path == "/open-compute/callback-channel" {
-        let upgrade = hyper::upgrade::on(&mut request);
-        tokio::spawn(async move {
-            *state.reverse.lock().await =
-                Some(hyper_util::rt::TokioIo::new(upgrade.await.unwrap()));
-        });
-        return Response::new(Body::empty());
-    }
-    if path == "/open-compute/probe-callback" {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let mut reverse = loop {
-            if let Some(reverse) = state.reverse.lock().await.take() {
-                break reverse;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        };
-        reverse.write_all(format!("CONNECT open-compute-probe.invalid:1 HTTP/1.1\r\nX-Proto: tcp\r\nX-Open-Compute-Container-Callback: {callback_token}\r\n\r\n").as_bytes()).await.unwrap();
-        let mut bytes = Vec::new();
-        loop {
-            let byte = reverse.read_u8().await.unwrap();
-            bytes.push(byte);
-            if bytes.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        assert!(bytes.starts_with(b"HTTP/1.1 202 "));
-        return Response::builder().status(204).body(Body::empty()).unwrap();
-    }
-    if path == "/open-compute/profile" {
-        Response::builder()
-            .header("Content-Type", "application/json")
-            .body(Body::from(
-                r#"{"protocol":"open-compute-container-sidecar","version":2}"#,
-            ))
-            .unwrap()
-    } else if path == "/ca" {
-        Response::new(Body::from(include_str!("fixtures/test-ca.pem")))
-    } else {
-        Response::builder().status(204).body(Body::empty()).unwrap()
-    }
 }
 
 #[tokio::test]

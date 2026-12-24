@@ -24,10 +24,10 @@ impl ControlDb {
         busy_timeout_ms: u64,
         clock: &dyn Clock,
     ) -> Result<(), PlatformError> {
-        crate::fs::validate_owned_file(path, false)?;
+        crate::fs::validate_owned_file(path)?;
         let source = Connection::open_with_flags(
-            leaf_nofollow_path(path)?,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            canonical_database_path(path)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|_| migration_failed("failed to open control database for upgrade preflight"))?;
         source
@@ -56,10 +56,8 @@ impl ControlDb {
 
     /// Open or create `control.sqlite` with P0.1 PRAGMAs.
     pub fn open(path: &Path, busy_timeout_ms: u64) -> Result<Self, PlatformError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let open_path = leaf_nofollow_path(path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let open_path = canonical_database_path(path)?;
         let conn = Connection::open_with_flags(&open_path, flags).map_err(|_| {
             PlatformError::new(
                 ErrorCode::MigrationFailed,
@@ -124,10 +122,8 @@ impl ControlDb {
         busy_timeout_ms: u64,
         make_uri: fn(&Path) -> String,
     ) -> Result<Self, PlatformError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_URI;
-        let open_path = leaf_nofollow_path(path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+        let open_path = canonical_database_path(path)?;
         let uri = make_uri(&open_path);
         let conn = Connection::open_with_flags(&uri, flags).map_err(|_| {
             PlatformError::new(
@@ -413,7 +409,7 @@ fn migration_failed(message: &'static str) -> PlatformError {
     PlatformError::new(ErrorCode::MigrationFailed, message)
 }
 
-pub(crate) fn leaf_nofollow_path(path: &Path) -> Result<std::path::PathBuf, PlatformError> {
+pub(crate) fn canonical_database_path(path: &Path) -> Result<std::path::PathBuf, PlatformError> {
     let parent = path.parent().ok_or_else(|| {
         PlatformError::new(
             ErrorCode::PathInvalid,
@@ -426,21 +422,13 @@ pub(crate) fn leaf_nofollow_path(path: &Path) -> Result<std::path::PathBuf, Plat
             "control database path must have a file name",
         )
     })?;
-    let parent_canon = std::fs::canonicalize(parent).map_err(|_| {
+    let parent_canon = crate::fs::canonicalize_local(parent).map_err(|_| {
         PlatformError::new(
             ErrorCode::PathInvalid,
             "control database parent cannot be canonicalized",
         )
     })?;
     let open_path = parent_canon.join(name);
-    if let Ok(meta) = std::fs::symlink_metadata(&open_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(PlatformError::new(
-            ErrorCode::PathInvalid,
-            "owned path must not be a symlink",
-        ));
-    }
     Ok(open_path)
 }
 
@@ -455,10 +443,23 @@ fn sqlite_wal_readonly_uri(path: &Path) -> String {
 fn sqlite_uri(path: &Path, immutable: bool) -> String {
     let raw = path.to_string_lossy();
     let mut encoded = String::from("file:");
-    for byte in raw.as_bytes() {
+    #[cfg(windows)]
+    let normalized = {
+        let slashes = raw.replace('\\', "/");
+        if slashes.len() >= 2 && slashes.as_bytes()[1] == b':' {
+            encoded.push_str("///");
+        }
+        slashes
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+    for byte in normalized.as_bytes() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(*byte as char);
+            }
+            b':' if cfg!(windows) => {
+                encoded.push(':');
             }
             other => {
                 encoded.push_str(&format!("%{other:02X}"));

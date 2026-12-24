@@ -11,7 +11,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { absoluteDestination, repository, sha256 } from "./workerd-archive.ts";
 
@@ -62,19 +62,17 @@ if (
   !destination ||
   !isAbsolute(source) ||
   /[\r\n]/.test(source) ||
-  source.split("/").includes("..") ||
+  source.split(/[\\/]/).includes("..") ||
   (await realpath(source)) !== source
 )
   throw new Error(
     "--source and --dest are required absolute paths without symlinks",
   );
 const input = await lstat(source);
-if (
-  !input.isFile() ||
-  input.mode & 0o022 ||
-  !(input.mode & 0o100) ||
-  input.size > 1024 * 1024 * 1024
-)
+const unsafeMode =
+  process.platform !== "win32" &&
+  (Boolean(input.mode & 0o022) || !(input.mode & 0o100));
+if (!input.isFile() || unsafeMode || input.size > 1024 * 1024 * 1024)
   throw new Error("unsafe browser executable");
 const binary = await readFile(source);
 const binarySha256 = sha256(binary);
@@ -104,6 +102,10 @@ const scratch = await mkdtemp(join(purpose, "run-"));
 await mkdir(join(scratch, "tmp"), { mode: 0o700 });
 let child: ReturnType<typeof spawn> | undefined;
 let finished = false;
+let exitCode: number | null = null;
+let signal: NodeJS.Signals | null = null;
+let spawnError: string | null = null;
+let readinessFailure: "process-exited" | "deadline" | null = null;
 let completed: Promise<void> | undefined;
 let socket: WebSocket | undefined;
 let stderr = "";
@@ -120,12 +122,14 @@ try {
     mode: constants.COPYFILE_FICLONE,
     filter: async (path) => {
       const entry = await lstat(path);
-      if ((!entry.isFile() && !entry.isDirectory()) || entry.mode & 0o022)
+      const unsafeEntryMode =
+        process.platform !== "win32" && Boolean(entry.mode & 0o022);
+      if ((!entry.isFile() && !entry.isDirectory()) || unsafeEntryMode)
         throw new Error("unsafe browser installation entry");
       return true;
     },
   });
-  const executable = join(target, source.split("/").at(-1) ?? "");
+  const executable = join(target, basename(source));
   if (sha256(await readFile(executable)) !== binarySha256)
     throw new Error("browser executable changed during preparation");
   child = spawn(
@@ -153,8 +157,19 @@ try {
       finished = true;
       resolve();
     };
-    child?.once("exit", end);
-    child?.once("error", end);
+    child?.once("exit", (code, exitSignal) => {
+      exitCode = code;
+      signal = exitSignal;
+      finished = true;
+    });
+    child?.once("error", (error: NodeJS.ErrnoException) => {
+      spawnError =
+        error.code && /^[A-Z][A-Z0-9_]{0,31}$/.test(error.code)
+          ? error.code
+          : "UNKNOWN";
+      finished = true;
+    });
+    child?.once("close", end);
   });
   child.stderr?.on("data", (bytes: Buffer) => {
     stderr = (stderr + bytes.toString()).slice(-16384);
@@ -162,17 +177,23 @@ try {
   const deadline = performance.now() + 60_000;
   let port: number | undefined;
   while (port === undefined) {
-    if (finished || performance.now() > deadline)
+    if (finished || performance.now() > deadline) {
+      readinessFailure = finished ? "process-exited" : "deadline";
       throw new Error("native browser readiness failed");
+    }
     try {
       const text = await readFile(
         join(scratch, "profile/DevToolsActivePort"),
         "utf8",
       );
-      const candidate = Number(text.split("\n")[0]);
-      if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65535)
-        throw new Error("invalid native debugger port");
-      port = candidate;
+      // Chrome creates the file before writing it; wait for the complete first line.
+      const newline = text.indexOf("\n");
+      if (newline !== -1) {
+        const candidate = Number(text.slice(0, newline));
+        if (!Number.isInteger(candidate) || candidate < 1 || candidate > 65535)
+          throw new Error("invalid native debugger port");
+        port = candidate;
+      } else await delay(25);
     } catch (error) {
       if (!(
         error instanceof Error &&
@@ -323,9 +344,25 @@ try {
   }
   socket?.close();
   await writeFile(join(scratch, "stderr.log"), stderr, { mode: 0o600 });
+  await writeFile(
+    join(scratch, "result.json"),
+    JSON.stringify({
+      binarySha256,
+      successful,
+      finished,
+      readinessFailure,
+      exitCode,
+      signal,
+      spawnError,
+    }) + "\n",
+    { mode: 0o600 },
+  );
   if (successful) await rm(scratch, { recursive: true });
-  else if (targetCreated)
-    console.error(`Incomplete prepared installation retained: ${target}`);
+  else {
+    console.error(`Browser preparation evidence retained: ${scratch}`);
+    if (targetCreated)
+      console.error(`Incomplete prepared installation retained: ${target}`);
+  }
 }
 if (!finished) throw new Error("native browser did not exit");
 console.log(`OPEN_COMPUTE_TEST_BROWSER=${preparedExecutable}`);

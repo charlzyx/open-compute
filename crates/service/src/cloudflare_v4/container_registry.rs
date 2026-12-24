@@ -18,7 +18,7 @@ use open_compute_storage::containers::{
     ContainerAuthority, ContainerRegistryBlob, validate_registry_tag,
 };
 use sha2::{Digest as _, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use tokio::io::AsyncWriteExt as _;
 
 pub(super) fn router() -> Router<HttpState> {
@@ -177,13 +177,11 @@ async fn blob_request(
                 open_compute_core::wall_time_ms() + 900_000,
             )?;
             let path = upload_path(service, id)?;
-            let file = tokio::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .await
-                .map_err(|_| invalid())?;
+            let mut options = tokio::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let file = options.open(&path).await.map_err(|_| invalid())?;
             file.sync_all().await.map_err(|_| invalid())?;
             return upload_reply(repository, id, 0, StatusCode::ACCEPTED);
         }
@@ -335,17 +333,20 @@ async fn manifest_request(
         }
         let available = repo.registry_blobs(service.instance_id(), repository)?;
         let mut blobs = Vec::new();
+        let mut referenced = BTreeSet::new();
         for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
             let sha = parse_digest(&descriptor.digest)?;
             let blob = available
                 .iter()
                 .find(|blob| blob.sha256 == sha && blob.size == descriptor.size)
                 .ok_or_else(not_found)?;
-            blobs.push(ArtifactRef::new(
-                ARTIFACT_KEY_VERSION,
-                &hex::encode(sha),
-                blob.size,
-            )?);
+            if referenced.insert(sha) {
+                blobs.push(ArtifactRef::new(
+                    ARTIFACT_KEY_VERSION,
+                    &hex::encode(sha),
+                    blob.size,
+                )?);
+            }
         }
         let config = blobs.first().ok_or_else(invalid)?;
         if config.size() > 1 << 20 {
@@ -518,10 +519,10 @@ fn not_found() -> PlatformError {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "container_registry_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "container_registry_mount_tests.rs"]
 mod mount_tests;

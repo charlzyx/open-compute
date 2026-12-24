@@ -18,12 +18,6 @@ pub const SYSTEM_MODULE_PREFIX: &str = "cloudflare-internal:";
 const SYSTEM_WORKER_MANIFEST: &[u8] =
     include_bytes!("../../../packages/runtime/dist/manifest.json");
 
-/// Embedded system Worker manifest digest; changes prevent reuse across runtime builds.
-#[must_use]
-pub fn system_worker_sources_sha256() -> [u8; 32] {
-    Sha256::digest(SYSTEM_WORKER_MANIFEST).into()
-}
-
 /// Immutable asset identity and routing included in the version descriptor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -358,10 +352,6 @@ fn canonical_service_json(
 
 impl BindingDescriptorV1 {
     /// Validate and build the P0.3 capability version implemented by the static registry.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "immutable descriptor inputs remain explicit at the authority boundary"
-    )]
     pub fn new(
         binding_id: BindingId,
         name: String,
@@ -535,10 +525,6 @@ pub struct WorkerCodeDescriptorV1 {
 
 impl WorkerCodeDescriptorV1 {
     /// Build and validate the canonical descriptor with every current product binding kind.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "immutable descriptor inputs remain explicit at the authority boundary"
-    )]
     pub fn new(
         instance_id: InstanceId,
         worker_id: WorkerId,
@@ -737,7 +723,7 @@ impl WorkerCodeDescriptorV1 {
             secret_revisions,
             binding_descriptors,
             queue_binding_descriptors,
-            system_worker_sources_sha256: hex::encode(system_worker_sources_sha256()),
+            system_worker_sources_sha256: hex::encode(Sha256::digest(SYSTEM_WORKER_MANIFEST)),
             workflow_binding_descriptors,
             service_descriptors,
             cache_policy,

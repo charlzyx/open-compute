@@ -8,6 +8,7 @@ pub(super) async fn run_prepared(prepared: PreparedPlatform) -> Result<(), Platf
     serve(Box::pin(composition::compose(prepared)).await?).await
 }
 
+#[cfg(unix)]
 fn spawn_instance_control(
     mut control: crate::instance_control::InstanceControl,
     mut updates: mpsc::UnboundedReceiver<crate::instance_control::GenerationDescriptor>,
@@ -26,6 +27,36 @@ fn spawn_instance_control(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => control.poll_once()?,
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+fn spawn_instance_control(
+    mut control: crate::instance_control::InstanceControl,
+    mut updates: mpsc::UnboundedReceiver<crate::instance_control::GenerationDescriptor>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Result<(), PlatformError>> {
+    tokio::spawn(async move {
+        let mut updates_open = true;
+        loop {
+            let stream = tokio::select! {
+                _ = shutdown.changed() => break,
+                update = updates.recv(), if updates_open => {
+                    if let Some(descriptor) = update {
+                        control.update_descriptor(descriptor)?;
+                    } else {
+                        updates_open = false;
+                    }
+                    continue;
+                }
+                result = control.accept_stream() => result?,
+            };
+            control.serve_stream(stream).await?;
+            if *shutdown.borrow() {
+                break;
             }
         }
         Ok(())
@@ -97,15 +128,14 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         images,
         browser,
         document_parser,
-        generation_auth,
-        binding_generation_auth,
-        observability_generation_auth,
         runtime_source_listener,
         runtime_source_addr,
         binding_backend_listener,
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         maintenance_backend,
         maintenance_object_storage,
@@ -131,7 +161,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         maintenance_do_lifecycle,
         binding_executor,
         binding_ai_search,
-        dashboard_dispatch,
         generation_startup_id,
         dashboard_auth,
         state,
@@ -142,7 +171,15 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
 
     let state = state
         .with_local_origin_addr(public_addr)
-        .with_control_origin_addr(admin_addr.unwrap_or(public_addr));
+        .with_control_origin_addr(admin_addr.unwrap_or(public_addr))
+        .with_external_ingress(
+            loaded
+                .config
+                .external_ingress
+                .as_ref()
+                .map_or_default(|external| external.hostnames.clone()),
+            opts.external_ingress_bound.clone(),
+        );
     record(&opts, "listen");
     #[cfg(any(test, feature = "test-support"))]
     if let Err(err) = fail_after(&opts, FailAfter::Listen, &metrics, StartStage::Listen) {
@@ -160,37 +197,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
     if let Some(api) = &opts.daemon_api {
         api.register_cache(instance_id, &cache, &storage)?;
     }
-    let control_scope = opts
-        .scope
-        .ok_or_else(|| PlatformError::new(ErrorCode::ConfigInvalid, "OCD scope is missing"))?;
-    let scoped_run_root = opts
-        .instance_registry
-        .as_ref()
-        .map(|registry| registry.root_for(control_scope).join("run"));
-    let control_root = crate::instance_control::runtime_dir_for(
-        control_scope,
-        &instance_id,
-        scoped_run_root.as_deref(),
-    )?;
-    let public_bound = Some(public_addr.to_string());
-    let admin_bound = admin_addr.map(|addr| addr.to_string());
-    let control_descriptor = crate::instance_control::build_descriptor(
-        &instance_id,
-        &loaded.path,
-        generation_startup_id,
-        env!("CARGO_PKG_VERSION"),
-        control_scope,
-        public_bound,
-        admin_bound,
-        "starting",
-        SystemTime::now(),
-    )?;
-    let instance_control = crate::instance_control::InstanceControl::publish(
-        &control_root,
-        control_descriptor.clone(),
-        shutdown_tx.clone(),
-        dashboard_auth,
-    )?;
     let state = match (&loaded.config.public_gateway, &opts.gateway_pids) {
         (Some(_), Some((child_pid, qualified_pid))) => {
             state.with_public_gateway_process(child_pid.clone(), qualified_pid.clone())
@@ -203,9 +209,51 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         }
         (None, _) => state,
     };
-    let (control_update_tx, control_update_rx) = mpsc::unbounded_channel();
-    let control_task =
-        spawn_instance_control(instance_control, control_update_rx, shutdown_rx.clone());
+    let (control_descriptor, control_update_tx, control_task) =
+        if opts.runtime_sockets_dir.is_some() {
+            (None, None, None)
+        } else {
+            let control_scope = opts.scope.ok_or_else(|| {
+                PlatformError::new(ErrorCode::ConfigInvalid, "OCD scope is missing")
+            })?;
+            let scoped_run_root = opts
+                .instance_registry
+                .as_ref()
+                .map(|registry| registry.root_for(control_scope).join("run"));
+            let control_root = crate::instance_control::runtime_dir_for(
+                control_scope,
+                &instance_id,
+                scoped_run_root.as_deref(),
+            )?;
+            let public_bound = Some(public_addr.to_string());
+            let admin_bound = admin_addr.map(|addr| addr.to_string());
+            let control_descriptor = crate::instance_control::build_descriptor(
+                &instance_id,
+                &loaded.path,
+                generation_startup_id,
+                env!("CARGO_PKG_VERSION"),
+                control_scope,
+                public_bound,
+                admin_bound,
+                "starting",
+                SystemTime::now(),
+            )?;
+            let instance_control = crate::instance_control::InstanceControl::publish(
+                &control_root,
+                control_descriptor.clone(),
+                shutdown_tx.clone(),
+                dashboard_auth,
+                loaded.config.dashboard.enabled,
+            )?;
+            let (control_update_tx, control_update_rx) = mpsc::unbounded_channel();
+            let control_task =
+                spawn_instance_control(instance_control, control_update_rx, shutdown_rx.clone());
+            (
+                Some(control_descriptor),
+                Some(control_update_tx),
+                Some(control_task),
+            )
+        };
     let mut shutdown_maintenance = shutdown_rx.clone();
     let maintenance_storage = storage.clone();
     let maintenance_store = store.clone();
@@ -312,15 +360,14 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         images,
         browser,
         document_parser,
-        generation_auth,
-        binding_generation_auth,
-        observability_generation_auth,
         runtime_source_listener,
         runtime_source_addr,
         binding_backend_listener,
         binding_backend_addr,
         observability_backend_listener,
         observability_backend_addr,
+        #[cfg(windows)]
+        mtls,
         compiler,
         store,
         package,
@@ -339,7 +386,6 @@ async fn serve(composed: composition::ComposedPlatform) -> Result<(), PlatformEr
         d1_backend,
         binding_executor,
         binding_ai_search,
-        dashboard_dispatch,
         state,
         instance_id,
         shared_routes,
@@ -360,7 +406,7 @@ mod container_maintenance_tests {
     use super::*;
 
     fn test_transport() -> WorkerdTransport {
-        WorkerdTransport::new(GenerationAuthRegistry::new(), Arc::new(Mutex::new(None)))
+        WorkerdTransport::new(Arc::new(Mutex::new(None)))
     }
 
     #[tokio::test]

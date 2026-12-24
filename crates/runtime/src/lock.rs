@@ -1,7 +1,7 @@
 //! Strict current Day1 `workerd.lock.json` schema. Obsolete fields are rejected.
 
 use crate::fsutil::{
-    MAX_LOCK_BYTES, parse_sha256_hex, read_regular_nofollow_bounded, require_absolute,
+    MAX_LOCK_BYTES, parse_sha256_hex, read_regular_file_bounded, require_absolute,
     require_regular_file,
 };
 use open_compute_core::{ErrorCode, PlatformError};
@@ -13,7 +13,6 @@ use std::path::Path;
 use url::Url;
 
 const SCHEMA_VERSION: u32 = 4;
-const TOKEN_PLACEHOLDER: &str = "__OPEN_COMPUTE_INTERNAL_TOKEN__";
 
 /// Pinned workerd release lock.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -264,12 +263,6 @@ impl RuntimeLock {
         })?;
         Ok((name, target))
     }
-
-    /// Token placeholder embedded in the packaged Cap'n Proto template.
-    #[must_use]
-    pub const fn token_placeholder() -> &'static str {
-        TOKEN_PLACEHOLDER
-    }
 }
 
 impl PyodideBundlePin {
@@ -358,6 +351,7 @@ impl RuntimeTarget {
             "darwin-x64" => "workerd-darwin-64.gz",
             "linux-x64" => "workerd-linux-64.gz",
             "linux-arm64" => "workerd-linux-arm64.gz",
+            "windows-x64" => "workerd-windows-64.gz",
             _ => "",
         };
         if self.archive_name != expected_archive {
@@ -539,7 +533,7 @@ fn valid_gregorian_date(year: i32, month: u32, day: u32) -> bool {
 
 fn validate_target_name(name: &str) -> Result<(), PlatformError> {
     match name {
-        "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64" => Ok(()),
+        "darwin-arm64" | "darwin-x64" | "linux-x64" | "linux-arm64" | "windows-x64" => Ok(()),
         _ => Err(PlatformError::new(
             ErrorCode::RuntimeInvalid,
             "unknown workerd lock target name",
@@ -553,6 +547,7 @@ fn current_target_name() -> Result<&'static str, PlatformError> {
         ("macos", "x86_64") => Ok("darwin-x64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
+        ("windows", "x86_64") => Ok("windows-x64"),
         _ => Err(PlatformError::new(
             ErrorCode::RuntimeInvalid,
             "current OS/arch is not a supported workerd target",
@@ -564,7 +559,7 @@ fn current_target_name() -> Result<&'static str, PlatformError> {
 pub fn load_runtime_lock(path: &Path) -> Result<(RuntimeLock, Vec<u8>), PlatformError> {
     require_absolute(path)?;
     require_regular_file(path)?;
-    let bytes = read_regular_nofollow_bounded(path, MAX_LOCK_BYTES)?;
+    let bytes = read_regular_file_bounded(path, MAX_LOCK_BYTES)?;
     Ok((RuntimeLock::parse(&bytes)?, bytes))
 }
 

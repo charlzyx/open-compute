@@ -54,13 +54,8 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let runs = repo_root().join(".temp/p21-python-main-run");
-        fs::create_dir_all(&runs).unwrap();
         let evidence = platform_process::Evidence(Some(
-            tempfile::Builder::new()
-                .prefix("main-")
-                .tempdir_in(&runs)
-                .unwrap(),
+            tempfile::Builder::new().prefix("main-").tempdir().unwrap(),
         ));
         let root = evidence.0.as_ref().unwrap().path().to_owned();
         let data = root.join("data");
@@ -268,9 +263,7 @@ impl Fixture {
                 RequestTarget::Worker(script),
             )
             .await;
-        let filesystem = (status != 200).then(|| {
-            rustix::fs::statvfs(&self.data).map(|stat| (stat.f_blocks, stat.f_bfree, stat.f_bavail))
-        });
+        let filesystem = (status != 200).then(|| open_compute_host::filesystem_space(&self.data));
         let failure = (status != 200).then(|| {
             let response = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
             json!({
@@ -323,8 +316,7 @@ impl Fixture {
         assert_eq!(status, 200, "JavaScript Version admission failed");
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["success"], true);
-        let version = version.unwrap().to_string();
-        let id = uuid::Uuid::parse_str(&version).unwrap().to_string();
+        let id = version.unwrap();
         let (state, prepared): (String, i64) = self.connection().query_row(
             "SELECT v.state, (SELECT count(*) FROM version_python_prepared p WHERE p.version_id=v.id)
              FROM worker_versions v JOIN workers w ON w.id=v.worker_id WHERE v.id=?1 AND w.name=?2",
@@ -332,7 +324,7 @@ impl Fixture {
         ).unwrap();
         assert_eq!(state, "ready");
         assert_eq!(prepared, 0, "JavaScript must not own a Python snapshot");
-        version
+        id.to_string()
     }
 
     pub(crate) async fn promote(&self, script: &str, version: &str) {
@@ -347,7 +339,7 @@ impl Fixture {
     }
 
     pub(crate) fn record(&self, script: &str, version: &str) -> PythonPreparedArtifactRecord {
-        let version = uuid::Uuid::parse_str(version).unwrap().to_string();
+        let version: VersionId = version.parse().unwrap();
         let connection = self.connection();
         let (state, identity, metadata, digest, size, created): (String, Vec<u8>, Vec<u8>, Vec<u8>, u64, i64) = connection.query_row(
             "SELECT v.state,p.prepared_identity_sha256,p.identity_json,p.artifact_sha256,p.artifact_size,p.created_at_ms
@@ -357,7 +349,7 @@ impl Fixture {
         ).expect("ready Python Version must own a prepared record");
         assert_eq!(state, "ready");
         let record = PythonPreparedArtifactRecord {
-            version_id: version.parse().unwrap(),
+            version_id: version,
             prepared_identity_sha256: identity.try_into().unwrap(),
             identity_json: metadata,
             artifact_sha256: digest.try_into().unwrap(),
@@ -385,7 +377,7 @@ impl Fixture {
 
     pub(crate) fn scheduler_connection(&self) -> rusqlite::Connection {
         rusqlite::Connection::open_with_flags(
-            self.data.join("scheduler.sqlite"),
+            self.data.join("control.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap()

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,18 @@ consumer = load('consume_images', 'consume-images.py')
 helper = load('materialize_helper', 'materialize-helper.py')
 broker = load('with_broker', 'with-broker.py')
 require = consumer.oci.require
+
+
+def event_projection(config):
+    return ('{"timeNano":{{.TimeNano}},"action":{{json (index (split (printf "%%s" .Action) ":") 0)}},'
+            '"role":{{if eq (index .Actor.Attributes "image") %s}}"qualification"'
+            '{{else if eq (index .Actor.Attributes "image") %s}}"sidecar"{{else}}"other"{{end}},'
+            '"exitCode":{{json (index .Actor.Attributes "exitCode")}}}'
+            % (json.dumps(config['qualification_image']), json.dumps(config['sidecar_image'])))
+
+
+def event_file_limit():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))
 
 
 def configuration(root, engine_socket, report, volume, policy):
@@ -87,7 +100,7 @@ def run(directory, engine_socket, binary, root, command):
     config = configuration(root / 'broker', engine_socket, report, volume, policy)
     require(binary.is_absolute() and binary.resolve() == binary
             and binary.stat().st_mode & 0o111, 'CANONICAL_EXECUTABLE_REQUIRED')
-    binary_sha, _, _ = consumer.oci.regular(binary, 1 << 30)
+    binary_sha, _, _ = consumer.oci.regular(binary, 4 << 30)  # with-broker.py BINARY_LIMIT
     docker = shutil.which('docker')
     require(docker is not None, 'DOCKER_CLI_REQUIRED')
     engine = helper.Engine(engine_socket)
@@ -100,9 +113,26 @@ def run(directory, engine_socket, binary, root, command):
     env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(root),
            'DOCKER_CONFIG': str(root / 'docker-config')}
     result = {'success': False, 'scope': 'Fixture image/helper/Broker lifecycle and explicit command',
-              'fullWorkspaceQualifiedByWrapper': False, 'mainExecuted': False}
+              'fullWorkspaceQualifiedByWrapper': False, 'mainExecuted': False,
+              'engineProfile': {k: anchor[k] for k in ('OSType', 'Architecture', 'Driver',
+                  'DriverStatus', 'CgroupDriver', 'CgroupVersion', 'ServerVersion')}}
     materialized = False
+    observer = None
+    event_output = None
+    health_observer = None
+    health_output = None
     try:
+        try:
+            status, version = engine.request('GET', '/version')
+            components = version.get('Components') if status == 200 and isinstance(version, dict) else None
+            result['engineRuntimeVersions'] = {
+                row['Name']: row['Version'] for row in components[:32]
+                if isinstance(row, dict) and row.get('Name') in ('Engine', 'containerd', 'runc')
+                and isinstance(row.get('Version'), str)
+                and re.fullmatch(r'v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]{1,64})?', row['Version'])
+            } if isinstance(components, list) else {}
+        except Exception as error:
+            result['engineRuntimeVersionsFailureClass'] = type(error).__name__
         for name in ('sidecar', 'qualification'):
             archive = directory / (name + '.docker.tar')
             fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -137,15 +167,24 @@ def run(directory, engine_socket, binary, root, command):
         with path.open('x') as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(text + '\n')
-        with (root / 'broker-command.log').open('xb') as log:
+        event_output = (root / 'engine-events.jsonl').open('xb')
+        # Select fields before writing; exec commands, IDs, names and labels never enter the log.
+        observer = subprocess.Popen([docker, '--host', 'unix://' + str(engine_socket),
+            'events', '--filter', 'type=container', '--format', event_projection(config)],
+            env=env, stdout=event_output, stderr=subprocess.DEVNULL, preexec_fn=event_file_limit)
+        health_output = (root / 'health-observations.jsonl').open('xb')
+        health_observer = subprocess.Popen([sys.executable, '-I', '-B', str(HERE / 'observe-health.py'),
+            '--engine-socket', str(engine_socket), '--image', config['qualification_image']],
+            env=env, stdout=health_output, stderr=subprocess.DEVNULL, preexec_fn=event_file_limit)
+        with (root / 'broker-command.log').open('xb') as log, broker.relay_gate_progress(log):
             done = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'with-broker.py'),
                 '--binary', str(binary), '--binary-sha256', binary_sha, '--config', str(path),
                 '--policy', str(HERE / 'policy.json'), '--images', str(directory / 'one'),
                 str(directory / 'two'), '--command', *command],
                 stdout=log, stderr=subprocess.STDOUT, env=os.environ)
-        value = json.loads((profile / 'evidence/result.json').read_bytes())
-        result.update(brokerWrapperExitCode=done.returncode, mainExecuted=value['mainExecuted'],
-                      mainExitCode=value.get('mainExitCode'))
+            value = json.loads((profile / 'evidence/result.json').read_bytes())
+            result.update(brokerWrapperExitCode=done.returncode, mainExecuted=value['mainExecuted'],
+                          mainExitCode=value.get('mainExitCode'))
         require(done.returncode == 0 and value['success'], 'BROKER_OR_COMMAND_FAILED')
         result['success'] = True
     except Exception as error:
@@ -153,6 +192,24 @@ def run(directory, engine_socket, binary, root, command):
         code = str(error) if isinstance(error, ValueError) else ''
         result['failureCode'] = code if re.fullmatch('[A-Z_]+', code) else None
     finally:
+        if health_observer is not None:
+            try:
+                result['healthObserverCleanup'] = broker.stop_child(health_observer)
+            except Exception as error:
+                result['success'] = False
+                result['healthObserverCleanupFailureClass'] = type(error).__name__
+        if health_output is not None:
+            health_output.close()
+            result['healthObservationLogBytes'] = (root / 'health-observations.jsonl').stat().st_size
+        if observer is not None:
+            try:
+                result['eventObserverCleanup'] = broker.stop_child(observer)
+            except Exception as error:
+                result['success'] = False
+                result['eventObserverCleanupFailureClass'] = type(error).__name__
+        if event_output is not None:
+            event_output.close()
+            result['engineEventLogBytes'] = (root / 'engine-events.jsonl').stat().st_size
         try:
             after = engine.inventory()
             require(not after['containers'] and after['networks'] == before['networks'],

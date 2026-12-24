@@ -22,7 +22,7 @@ const shared = moduleUrl(`
   export const doPolicy = () => ({});
   export const tenantGlobalOutbound = () => null;
   export const currentStartupGeneration = () => 'generation';
-  export const TOKEN_HEADER = 'x-open-compute-internal-token';
+
 `);
 const protocol = moduleUrl(
   await compileRuntime("durable-objects/host-protocol.ts", {
@@ -174,7 +174,6 @@ function fixture(containerClasses = [declaration]) {
     exports: { AlarmIndex: () => ({}), FacetManager: () => ({}) },
   };
   const env = {
-    INTERNAL_TOKEN: "fixture-generation",
     NATIVE_DO_ID: { create: (id) => id },
     LOADER: {
       get(name, getCode) {
@@ -342,6 +341,38 @@ for (const failure of ["failLoader", "failClass", "failCode"]) {
     assert.equal(state.revocations.length, 1);
   });
 }
+
+test("reused broken facet resets once and starts recovery grant", async () => {
+  const { host, state } = fixture([
+    declaration,
+    { ...declaration, className: "Child" },
+  ]);
+  assert.equal(
+    await host.__openComputeFacetGet(
+      authority,
+      ["child"],
+      { entrypoint: "Child", id: "child", props: {} },
+      "label",
+    ),
+    "child",
+  );
+  assert.equal(state.grants.length, 1);
+  assert.equal(state.codeReads, 0);
+  let initCalls = 0;
+  state.initializeBarrier = () => {
+    if (++initCalls === 1) throw new Error("controlled-reused-init-failure");
+  };
+  assert.deepEqual(await (await host.fetch(startRequest())).json(), {
+    started: true,
+  });
+  assert.equal(initCalls, 2);
+  assert.equal(state.grants.length, 2);
+  assert.equal(state.grants[0].revoked, true);
+  assert.equal(state.grants[0].starts, 0);
+  assert.equal(state.grants[1].revoked, false);
+  assert.equal(state.grants[1].starts, 1);
+  assert.deepEqual(state.revocations, [state.grants[0]]);
+});
 
 test("concurrent advance shares one issued grant", async () => {
   const { host, state } = fixture();

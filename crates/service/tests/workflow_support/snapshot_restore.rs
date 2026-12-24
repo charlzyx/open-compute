@@ -10,7 +10,6 @@ use open_compute_storage::platform_snapshot::{
     PreparePlatformSnapshotRequest, prepare_platform_snapshot, sign_snapshot_manifest,
     verify_snapshot_manifest_mac,
 };
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 #[path = "durable_snapshot.rs"]
@@ -123,11 +122,6 @@ async fn workflow_snapshot_fresh_host_replays_committed_steps_with_fresh_generat
     }
     let source_config = storage_config(original.storage.data_dir().root());
     let key = inspect_master_key(&source_config).unwrap();
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
     let release = platform_capabilities(&PlatformConfig::local_test_config())
         .unwrap()
         .release;
@@ -171,21 +165,21 @@ async fn workflow_snapshot_fresh_host_replays_committed_steps_with_fresh_generat
     assert_eq!(snapshot.manifest.source_release, release);
     let fresh = tempfile::Builder::new()
         .prefix("workflow-restored-")
-        .tempdir_in(workspace.join(".temp/workflow-run"))
+        .tempdir()
         .unwrap();
     let data = fresh.path().join("fresh-host");
     let restore = RestoreTarget::acquire(&data).unwrap();
     for file in &snapshot.files {
         let path = restore.destination_for(&file.entry.restore_path).unwrap();
         std::fs::copy(&file.staging_path, &path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        open_compute_host::set_private_file_permissions(&path).unwrap();
     }
     restore
         .validate_and_publish(&snapshot.manifest, key.fingerprint(), 5000, b"{}")
         .unwrap();
     let recovery_key = fresh.path().join("recovery.key");
     std::fs::copy(&source_config.master_key_file, &recovery_key).unwrap();
-    std::fs::set_permissions(&recovery_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    open_compute_host::set_private_file_permissions(&recovery_key).unwrap();
     let mut config_storage = storage_config(&data);
     config_storage.master_key_file = recovery_key;
     let restored_storage =
@@ -196,7 +190,7 @@ async fn workflow_snapshot_fresh_host_replays_committed_steps_with_fresh_generat
     );
     let restored_store = Arc::new(
         SchedulerStore::open(
-            &data.join("scheduler.sqlite"),
+            &data.join("control.sqlite"),
             5000,
             now(),
             restored_storage.identity().instance_id,
@@ -296,9 +290,14 @@ async fn workflow_snapshot_fresh_host_replays_committed_steps_with_fresh_generat
             .unwrap(),
         open_compute_workers::WorkflowStatus::Complete { .. }
     ));
-    restored.stop().await;
+    // Close backend, SchedulerStore, and cloned PlatformStorage handles before temp dirs drop on Windows.
+    restored.quiesce().await;
     restored_backend.await.unwrap().unwrap();
-    original.stop().await;
+    drop(restored_store);
+    drop(restored_storage);
+    drop(restored);
+    drop(store);
+    drop(original);
 }
 
 const SOURCE: &str = r#"

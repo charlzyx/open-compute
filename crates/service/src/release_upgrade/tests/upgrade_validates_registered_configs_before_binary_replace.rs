@@ -25,7 +25,7 @@ async fn upgrade_rejects_unloadable_registered_configuration() {
     let config = write_loadable_config(&missing_root);
     registry
         .register(
-            &config.canonicalize().unwrap(),
+            &canonical_path(&config),
             ServiceScope::User,
             SystemTime::now(),
         )
@@ -35,7 +35,7 @@ async fn upgrade_rejects_unloadable_registered_configuration() {
     let changed_config = write_loadable_config(&changed_root);
     registry
         .register(
-            &changed_config.canonicalize().unwrap(),
+            &canonical_path(&changed_config),
             ServiceScope::User,
             SystemTime::now(),
         )
@@ -89,13 +89,13 @@ async fn upgrade_identifies_every_invalid_active_registration_before_replace() {
     let config = write_loadable_config(&config_root);
     registry
         .register(
-            &config.canonicalize().unwrap(),
+            &canonical_path(&config),
             ServiceScope::User,
             SystemTime::now(),
         )
         .unwrap();
     fs::write(&config, b"not valid toml").unwrap();
-    let manager = FakeServiceManager::default();
+    let manager = FakeServiceManager::with_daemon(registry.root_for(ServiceScope::User));
     manager
         .install(ServiceScope::User, None, &binary_path)
         .unwrap();

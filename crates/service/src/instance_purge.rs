@@ -7,9 +7,9 @@ use crate::instance_registry::{
 use crate::service_manager::ServiceManager;
 use open_compute_core::{ErrorCode, InstanceSelector, PlatformError};
 use open_compute_storage::lock::InspectLock;
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,16 +17,11 @@ use std::path::{Component, Path, PathBuf};
 struct PurgePlan {
     record: InstanceRecord,
     config_path: PathBuf,
-    config_sha256: String,
     data_dir: PathBuf,
     external_authority: Option<String>,
 }
 
 /// Select and purge exactly one registered instance.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "CLI boundary mirrors explicit purge inputs"
-)]
 pub(crate) fn run_selected_purge(
     config: Option<&Path>,
     instance: Option<&InstanceSelector>,
@@ -100,12 +95,6 @@ pub(crate) fn purge_records(
         return Ok(());
     }
     let _guards = offline_guards(&plans, registry, manager)?;
-    for plan in &plans {
-        if let Err(error) = verify_config_unchanged(plan) {
-            write_remaining(&plans, out)?;
-            return Err(error);
-        }
-    }
     for plan in &plans {
         if let Err(error) = delete_state_roots(plan, out) {
             write_remaining(&plans, out)?;
@@ -191,21 +180,6 @@ fn build_plans(
             ));
         }
         let config_path = record.config_path().to_owned();
-        let config_sha256 = if destructive {
-            let loaded = load_platform_config_from(&config_path, Path::new("/"))?;
-            let actual = loaded.sha256.clone();
-            if actual != record.config_sha256
-                || loaded.config.data.path != Path::new(&record.data_path)
-            {
-                return Err(PlatformError::new(
-                    ErrorCode::InstanceRegistryInvalid,
-                    "configuration changed after instance registration; re-register before purge",
-                ));
-            }
-            actual
-        } else {
-            record.config_sha256.clone()
-        };
         let data_dir = PathBuf::from(&record.data_path);
         let external_authority = match &record.object_authority {
             RegisteredObjectAuthority::Local => None,
@@ -216,7 +190,6 @@ fn build_plans(
         let plan = PurgePlan {
             record: record.clone(),
             config_path,
-            config_sha256,
             data_dir,
             external_authority,
         };
@@ -253,10 +226,13 @@ fn validate_printable_plan(plan: &PurgePlan) -> Result<(), PlatformError> {
 }
 
 fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
+    #[cfg(unix)]
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     for path in [&plan.config_path, &plan.data_dir] {
         if !path.is_absolute()
-            || path == Path::new("/")
+            || path.parent().is_none()
             || home.as_deref() == Some(path.as_path())
             || path
                 .components()
@@ -268,7 +244,7 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
             ));
         }
         if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+            && open_compute_host::is_reparse_point(&meta)
         {
             return Err(PlatformError::new(
                 ErrorCode::PathInvalid,
@@ -278,14 +254,14 @@ fn validate_plan_paths(plan: &PurgePlan) -> Result<(), PlatformError> {
         validate_no_symlink_ancestors(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(&plan.config_path)
-        && (!meta.is_file() || meta.nlink() != 1)
+        && (!meta.is_file() || link_count(&plan.config_path, &meta)? != 1)
     {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config must be a uniquely owned regular file",
         ));
     }
-    if plan.config_path.starts_with(&plan.data_dir) {
+    if path_starts_with(&plan.config_path, &plan.data_dir) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge config and data roots must not overlap",
@@ -328,7 +304,47 @@ fn validate_no_overlaps(
 }
 
 fn overlaps(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
+    path_starts_with(left, right) || path_starts_with(right, left)
+}
+
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.starts_with(prefix)
+    }
+    #[cfg(windows)]
+    {
+        let mut p_it = path.components();
+        for pref in prefix.components() {
+            let Some(part) = p_it.next() else {
+                return false;
+            };
+            let left = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            let right = pref.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if left != right {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn link_count(path: &Path, meta: &fs::Metadata) -> Result<u64, PlatformError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(meta.nlink())
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        open_compute_host::path_link_count(path).map_err(|_| {
+            PlatformError::new(
+                ErrorCode::PathInvalid,
+                "failed to inspect purge entry link count",
+            )
+        })
+    }
 }
 
 fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
@@ -343,7 +359,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             ));
         }
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || open_compute_host::is_reparse_point(&meta) {
         return Err(PlatformError::new(
             ErrorCode::PathInvalid,
             "purge root must be a real directory",
@@ -360,7 +376,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             let meta = fs::symlink_metadata(entry.path()).map_err(|_| {
                 PlatformError::new(ErrorCode::PathInvalid, "failed to inspect purge tree entry")
             })?;
-            if meta.file_type().is_symlink() {
+            if open_compute_host::is_reparse_point(&meta) {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains a symlink",
@@ -368,7 +384,7 @@ fn validate_delete_tree(root: &Path) -> Result<(), PlatformError> {
             }
             if meta.is_dir() {
                 pending.push(entry.path());
-            } else if !meta.is_file() || meta.nlink() != 1 {
+            } else if !meta.is_file() || link_count(&entry.path(), &meta)? != 1 {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge tree contains an ambiguous filesystem entry",
@@ -383,8 +399,11 @@ fn validate_no_symlink_ancestors(path: &Path) -> Result<(), PlatformError> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if open_compute_host::is_reparse_point(&meta) => {
                 return Err(PlatformError::new(
                     ErrorCode::PathInvalid,
                     "purge target has a symlink ancestor",
@@ -509,34 +528,6 @@ fn offline_guards(
     Ok((scope_lock, locks))
 }
 
-fn verify_config_unchanged(plan: &PurgePlan) -> Result<(), PlatformError> {
-    let metadata = fs::symlink_metadata(&plan.config_path).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::PathInvalid,
-            "purge config disappeared before deletion",
-        )
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(PlatformError::new(
-            ErrorCode::PathInvalid,
-            "purge config must remain a regular non-symlink file",
-        ));
-    }
-    let bytes = fs::read(&plan.config_path).map_err(|_| {
-        PlatformError::new(
-            ErrorCode::PathInvalid,
-            "purge config disappeared before deletion",
-        )
-    })?;
-    if hex::encode(Sha256::digest(bytes)) != plan.config_sha256 {
-        return Err(PlatformError::new(
-            ErrorCode::InstanceRegistryInvalid,
-            "purge config changed after planning; local state was retained",
-        ));
-    }
-    Ok(())
-}
-
 fn delete_state_roots(plan: &PurgePlan, out: &mut impl Write) -> Result<(), PlatformError> {
     validate_delete_tree(&plan.data_dir)?;
     remove_tree(&plan.data_dir)?;
@@ -589,6 +580,6 @@ fn io_failed() -> PlatformError {
     PlatformError::new(ErrorCode::Internal, "failed to write lifecycle output")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "instance_purge_tests.rs"]
 mod tests;
