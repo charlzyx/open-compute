@@ -1,0 +1,19 @@
+test/glibc-compat/ocd-smoke.py
+  s_a98474ec85615c::t_af12d5de08fe0c 41-42,50,74,78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "76d468d9257631e09ec34696fee7283dcddbfc9a",
+  "prompts": {},
+  "sessions": {
+    "s_a98474ec85615c": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "9f106e6d-8c03-488c-ba2b-0c1562818c04",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "yangxiaochao <yangxiaochao@didiglobal.com>"
+    }
+  }
+}
